@@ -1,62 +1,86 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<plugin id="benkesmith-local-webserver" xmlns="http://apache.org/cordova/ns/plugins/1.0" version="1.0.0">
-    <name>Local WEBserver</name>
-    <description>A Cordova plugin for creating a local webserver on the phone, and communicating with other apps.</description>
+<plugin xmlns="http://apache.org/cordova/ns/plugins/1.0"
+        xmlns:android="http://schemas.android.com/apk/res/android"
+        id="cordova-plugin-boogie-webserver"
+        version="1.0.0">
+    <name>Boogie Local Webserver</name>
+    <description>Local HTTP server for Cordova apps (Android + iOS) — incoming requests are handled in JavaScript. Promise-based fork of benkesmith-local-webserver with all HTTP methods, configurable timeouts, and real error reporting. JS global: boogieWebserver.</description>
     <license>MIT</license>
-	<keywords>cordova,webserver,socket,local</keywords>
-    
-	<js-module src="www/LocalWebserver.js" name="LocalWebserver">
-        <clobbers target="LocalWebserver" />
+    <keywords>cordova,webserver,http,server,local,offline</keywords>
+
+    <engines>
+        <engine name="cordova" version=">=9.0.0" />
+    </engines>
+
+    <js-module src="www/webserver.js" name="webserver">
+        <clobbers target="boogieWebserver" />
     </js-module>
 
+    <!-- ============================ Android ============================ -->
     <platform name="android">
         <config-file target="res/xml/config.xml" parent="/*">
-            <feature name="LocalWebserver">
-                <param name="android-package" value="com.benkesmith.localwebserver.LocalWebserver" />
+            <feature name="WebserverPlugin">
+                <param name="android-package" value="hu.barthazi.webserver.WebserverPlugin" />
             </feature>
         </config-file>
+
+        <source-file src="src/android/WebserverPlugin.java" target-dir="src/hu/barthazi/webserver" />
+
+        <!-- Embedded HTTP server (single small JAR from Maven Central; mavenCentral()
+             is already in Cordova's repositories.gradle). -->
         <framework src="org.nanohttpd:nanohttpd:2.3.1" type="gradleReference" />
-	<source-file src="src/android/LocalWebserver.java" target-dir="src/com/benkesmith/localwebserver"/>
     </platform>
 
+    <!-- ============================== iOS ============================== -->
     <platform name="ios">
         <config-file target="config.xml" parent="/*">
-            <feature name="LocalWebserver">
-                <param name="ios-package" value="LocalWebserver" />
+            <feature name="WebserverPlugin">
+                <param name="ios-package" value="WebserverPlugin" />
             </feature>
         </config-file>
-	
-	<source-file src="src/ios/LocalWebserver.h" />
-	<source-file src="src/ios/LocalWebserver.m" />
-	
-	<podspec name="GCDWebServer" spec="~> 3.5.4" />   
-	
-	<config-file target="*-Info.plist" parent="NSAppTransportSecurity">
-	    <dict>
-	        <key>NSAllowsArbitraryLoads</key>
-	        <true/>
-	        <key>NSExceptionDomains</key>
-	        <dict>
-	            <key>localhost</key>
-	            <dict>
-	                <key>NSTemporaryExceptionAllowsInsecureHTTPLoads</key>
-	                <true/>
-	                <key>NSTemporaryExceptionMinimumTLSVersion</key>
-	                <string>TLSv1.0</string>
-	            </dict>
-	        </dict>
-	    </dict>
-	</config-file>
-	
-	<config-file target="*-Info.plist" parent="NSLocalNetworkUsageDescription">
-	    <string>This app needs local network access for communication.</string>
-	</config-file>
-	
-	<config-file target="*-Info.plist" parent="NSBonjourServices">
-	    <array>
-	        <string>_http._tcp</string>
-	    </array>
-	</config-file>
-	    
+
+        <header-file src="src/ios/WebserverPlugin.h" />
+        <source-file src="src/ios/WebserverPlugin.m" />
+
+        <!-- Embedded HTTP server via CocoaPods. Plain Objective-C, no use-frameworks
+             needed. After `cordova plugin add`, run `cordova prepare ios` (or
+             `pod install` in platforms/ios) to fetch the pod. -->
+        <podspec>
+            <config>
+                <source url="https://cdn.cocoapods.org/" />
+            </config>
+            <pods>
+                <pod name="GCDWebServer" spec="~> 3.5.4" />
+            </pods>
+        </podspec>
+
+        <!-- ATS: allow plain-HTTP loads from localhost (the server is HTTP, not HTTPS). -->
+        <config-file target="*-Info.plist" parent="NSAppTransportSecurity">
+            <dict>
+                <key>NSAllowsArbitraryLoads</key>
+                <true/>
+                <key>NSExceptionDomains</key>
+                <dict>
+                    <key>localhost</key>
+                    <dict>
+                        <key>NSTemporaryExceptionAllowsInsecureHTTPLoads</key>
+                        <true/>
+                        <key>NSTemporaryExceptionMinimumTLSVersion</key>
+                        <string>TLSv1.0</string>
+                    </dict>
+                </dict>
+            </dict>
+        </config-file>
+
+        <!-- iOS 14+ prompts for local-network access when other devices connect. -->
+        <config-file target="*-Info.plist" parent="NSLocalNetworkUsageDescription">
+            <string>This app runs a local web server so nearby devices and apps can communicate with it.</string>
+        </config-file>
+
+        <config-file target="*-Info.plist" parent="NSBonjourServices">
+            <array>
+                <string>_http._tcp</string>
+            </array>
+        </config-file>
     </platform>
 </plugin>

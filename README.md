@@ -1,126 +1,195 @@
-# benkesmith-local-webserver
+# cordova-plugin-boogie-webserver
 
-A lightweight, multiplatform Cordova plugin that lets your mobile app run a local HTTP server entirely offline, useful for inter-app communication or talking to local companion devices (e.g. a watch).
+![platforms](https://img.shields.io/badge/platforms-android%20%7C%20ios-blue)
+![license](https://img.shields.io/badge/license-MIT-green)
+![tests](https://img.shields.io/badge/tests-node--test-brightgreen)
 
-Inspired by `cordova-plugin-webserver`, but with minimal dependencies and direct Objective-C/Java code — no CocoaPods or Swift required.
+A **local HTTP server** for Cordova apps, on **Android and iOS**. Incoming requests are
+handed to JavaScript, and whatever your handler returns is sent back as the HTTP
+response — useful for inter-app communication, companion devices (e.g. a watch), or
+serving other devices on the LAN, entirely offline.
 
-## Plugin ID
+A fork of [benkesmith-local-webserver](https://github.com/ragcsalo/benkesmith-local-webserver)
+by Benke Smith — same minimal-dependency approach (direct Java / Objective-C on top of
+NanoHTTPD and GCDWebServer, no Swift, no build steps), with a Promise-based API, all
+HTTP methods on both platforms, real error reporting, and tests.
+
+## Why
+
+Sometimes the phone has to be the server: another app polls yours for state, a watch or
+IoT companion pushes readings, two devices sync over a hotspot with no internet in
+sight. This plugin runs a real HTTP server in your app's process and keeps all the
+routing/handler logic in JavaScript — the native side only accepts sockets and shuttles
+requests across the bridge.
+
+## Install
+
+From the Git repository:
+
 ```
-com.benkesmith.localwebserver
-```
-
-## Installation
-
-```
-cordova plugin add https://github.com/ragcsalo/benkesmith-local-webserver
-```
-
-### Optional: Allow file URL access in WebView
-
-To enable your local webserver to access files via `file://` and `http://localhost`, you may need to patch the `WebView` settings in your `MainActivity.java`.
-
-Add the following method to your `MainActivity` class:
-
-```java
-@Override
-protected void onStart() {
-    super.onStart();
-
-    if (this.appView != null) {
-        WebView webView = (WebView) this.appView.getView();
-        webView.getSettings().setAllowUniversalAccessFromFileURLs(true);
-        webView.getSettings().setAllowFileAccessFromFileURLs(true);
-        Log.d("LocalWebserver", "WebView settings patched");
-    } else {
-        Log.w("LocalWebserver", "appView is null in onStart()");
-    }
-}
+cordova plugin add https://github.com/boogie/cordova-plugin-boogie-webserver.git
 ```
 
-## API
+Or from a local checkout:
 
-### `LocalWebserver.start(port, success, error)`
-Starts the local HTTP server on the specified port.
+```
+cordova plugin add /path/to/cordova-plugin-boogie-webserver
+```
+
+That's all — `plugin.xml` wires everything:
+
+- **Android:** copies `WebserverPlugin.java` into the app, adds the
+  `org.nanohttpd:nanohttpd:2.3.1` dependency (from `mavenCentral()`, which Cordova's
+  `repositories.gradle` already includes), and registers the `WebserverPlugin` feature
+  in `config.xml`.
+- **iOS:** copies `WebserverPlugin.{h,m}`, adds the CocoaPods dependency
+  `GCDWebServer ~> 3.5.4`, registers the feature, and adds the `Info.plist` entries for
+  plain-HTTP localhost loads and iOS 14+ local-network access. After
+  `cordova plugin add`, run `cordova prepare ios` (or `pod install` in `platforms/ios`)
+  to fetch the pod.
+
+## JavaScript API
+
+The plugin clobbers a global `boogieWebserver`. Everything is Promise-based.
 
 ```js
-LocalWebserver.start(8069, () => {
-  console.log("Server started");
-}, console.error);
-```
+// 1. Start the server. Resolves the LAN address other devices can use.
+const { ip, port, url } = await boogieWebserver.start({ port: 8080 });
+console.log('Serving on', url);   // e.g. http://192.168.1.10:8080
 
-### `LocalWebserver.stop(success, error)`
-Stops the local HTTP server.
+// 2. Handle requests — return a response object (sync or async)...
+boogieWebserver.onRequest(async (request) => {
+  if (request.path === '/status') {
+    return { status: 200, body: { battery: 0.87 } };   // object body -> JSON
+  }
+  return { status: 404, body: 'Not found' };
+});
 
-```js
-LocalWebserver.stop(() => {
-  console.log("Server stopped");
-}, console.error);
-```
-
-### `LocalWebserver.onRequest(callback)`
-Sets up a listener for incoming HTTP requests.
-
-```js
-LocalWebserver.onRequest(function (request) {
-  console.log("Received request:", request);
-
-  LocalWebserver.sendResponse(request.requestId, {
-    status: 200,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ success: true })
+// ...or respond manually when you need to defer:
+boogieWebserver.onRequest((request) => {
+  somethingAsync(request, (result) => {
+    request.respond({ status: 200, headers: { 'X-From': 'boogie' }, body: result });
   });
 });
+
+// 3. Housekeeping.
+const running = await boogieWebserver.isRunning();
+await boogieWebserver.stop();
 ```
 
-Request object format:
+### `start(options)`
+
+`options` is `{ port, timeout }` (or a bare port number). `port` defaults to `8080`;
+`timeout` is the per-request answer deadline in milliseconds, default `30000` — a
+request your handler never answers gets a `504` after that. Resolves
+`{ ip, port, url }`; rejects if the server is already running or the port is taken.
+
+### `onRequest(handler)`
+
+Registers **the** request handler (calling it again replaces the previous one). The
+handler receives:
 
 ```json
 {
-  "requestId": "abc123",
-  "method": "GET",
+  "requestId": "8D2C…",
+  "method": "POST",
   "path": "/hello",
   "query": "a=1&b=2",
-  "body": "...",
-  "headers": {...}
+  "headers": { "content-type": "application/json" },
+  "body": "…raw body string…",
+  "remoteAddress": "192.168.1.23"
 }
 ```
 
-### `LocalWebserver.sendResponse(requestId, responseObj, success, error)`
-Sends a response to a pending request.
+plus a `respond(response)` method. Answer one of three ways:
+
+- **return** a response object (or a Promise of one) — it is sent automatically;
+- call **`request.respond(response)`** yourself (valid exactly once);
+- throw / reject — the client gets a `500` with the error message.
+
+### Response objects
 
 ```js
-LocalWebserver.sendResponse(requestId, {
-  status: 200,
-  headers: {
-    "Content-Type": "application/json",
-    "Access-Control-Allow-Origin": "*"
-  },
-  body: JSON.stringify({ success: true })
-}, success, error);
+{ status: 200, headers: { "Content-Type": "text/html" }, body: "<h1>hi</h1>" }
 ```
 
-Response object:
+Everything is optional: `status` defaults to `200`, `headers` to `{}`, `body` to `""`.
+A non-string `body` is JSON-stringified and — unless you set one — gets a
+`Content-Type: application/json` header.
 
-```json
-{
-  "status": 200,
-  "body": "string or JSON",
-  "headers": {
-    "Content-Type": "application/json",
-    "Access-Control-Allow-Origin": "*"
-  }
-}
+### `stop()` / `isRunning()`
+
+`stop()` is idempotent and answers still-pending requests with a `503` so clients
+don't hang. `isRunning()` resolves a boolean.
+
+### `sendResponse(requestId, response)`
+
+Low-level escape hatch behind `respond()`; useful if you route `requestId`s through
+your own queue.
+
+## Behavior notes
+
+- **One handler, held-open requests.** Each request blocks a native worker thread
+  until JS answers or the timeout fires — this is the simple model inherited from the
+  original plugin. Keep handlers fast; long jobs should respond early and deliver
+  results some other way.
+- **WebView reload stops the server.** After a page navigation the old JS callback is
+  gone, so the native side shuts the server down (instead of leaving a zombie that can
+  only time out). Call `start()` again from the new page.
+- **CORS:** if browsers on other devices will call your server, answer `OPTIONS`
+  preflights and add `Access-Control-Allow-Origin` yourself — both platforms pass all
+  methods (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS`, plus `HEAD` on Android)
+  through to your handler.
+- **Android `file://` WebViews:** to let the WebView itself fetch from
+  `http://localhost`, you may need Benke's original `MainActivity` patch
+  (`setAllowUniversalAccessFromFileURLs(true)` in `onStart()`); see the
+  [original README](https://github.com/ragcsalo/benkesmith-local-webserver#optional-allow-file-url-access-in-webview).
+
+## Differences from the original
+
+- Promise-based API (was success/error callbacks); `start()` takes `{ port, timeout }`
+  and resolves `{ ip, port, url }` (was a bare `"ip:port"` string).
+- Handler ergonomics: `request.respond()`, auto-respond on returned objects/Promises,
+  automatic `500` on handler errors.
+- All HTTP methods on iOS (was `GET`/`POST`/`OPTIONS` only).
+- iOS `start()` reports failures such as a taken port (was silently "successful").
+- Response headers are actually sent on Android (all but `Content-Type` were dropped).
+- Any status code works on Android (was limited to NanoHTTPD's enum).
+- Configurable per-request timeout answering `504` (was a fixed 30 s answering `500`),
+  and timed-out requests no longer leak in the pending map.
+- `stop()` is idempotent and releases pending requests with a `503`; `isRunning()` is
+  new; the server shuts down on WebView reload instead of leaking.
+- Requests look the same on both platforms (`remoteAddress`, `query`, `body`
+  everywhere); body is captured for `PATCH`/`DELETE` too.
+- Tests (`npm test`, plain `node:test`, no dependencies) and GitHub Actions CI.
+
+## Tests
+
+```
+npm test
 ```
 
-## Supported Platforms
+Runs on Node 18+ with the built-in `node:test` runner — no dev dependencies. The suite
+unit-tests the JS bridge against a mocked `cordova/exec` (request wrapping, auto
+respond, normalization, error paths) and cross-checks `plugin.xml`, `package.json`,
+and the native sources for consistency (ids, versions, referenced files, action
+names).
 
-- Android (Java)
-- iOS (Objective-C)
+## Layout
 
-## License
+```
+plugin.xml            — Cordova manifest (android + ios platforms, deps, Info.plist)
+package.json          — npm/cordova metadata, npm test
+www/webserver.js      — the JS bridge (global: boogieWebserver)
+src/android/WebserverPlugin.java   — native Android (NanoHTTPD)
+src/ios/WebserverPlugin.{h,m}      — native iOS (GCDWebServer)
+tests/                — node:test suite (JS bridge + plugin structure)
+```
 
-[![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+The Java package is `hu.barthazi.webserver`; the iOS class is `WebserverPlugin`.
 
-## Author
+## Credits & License
 
-Benke Smith (https://github.com/ragcsalo)
+MIT. Based on [benkesmith-local-webserver](https://github.com/ragcsalo/benkesmith-local-webserver)
+by [Benke Smith](https://github.com/ragcsalo) — the Git history of this repository
+preserves the original commits.

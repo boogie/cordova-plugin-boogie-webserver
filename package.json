@@ -1,31 +1,41 @@
 {
-  "name": "benkesmith-local-webserver",
+  "name": "cordova-plugin-boogie-webserver",
   "version": "1.0.0",
-  "description": "A Cordova plugin for creating a local webserver on the phone, and communicating with other apps.",
+  "description": "Local HTTP server for Cordova apps (Android + iOS) — incoming requests are handled in JavaScript. Promise-based fork of benkesmith-local-webserver. JS global: boogieWebserver.",
   "cordova": {
-    "id": "benkesmith-local-webserver",
+    "id": "cordova-plugin-boogie-webserver",
     "platforms": [
       "android",
       "ios"
     ]
   },
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  },
   "repository": {
     "type": "git",
-    "url": "https://github.com/ragcsalo/benkesmith-local-webserver.git"
+    "url": "git+https://github.com/boogie/cordova-plugin-boogie-webserver.git"
   },
+  "bugs": {
+    "url": "https://github.com/boogie/cordova-plugin-boogie-webserver/issues"
+  },
+  "homepage": "https://github.com/boogie/cordova-plugin-boogie-webserver#readme",
   "keywords": [
-    "cordova",
     "webserver",
-    "socket",
+    "http",
+    "server",
     "local",
-    "plugin"
+    "offline",
+    "ecosystem:cordova",
+    "cordova-android",
+    "cordova-ios"
   ],
-  "author": "Benke Smith <benke.smith@gmail.com>",
-  "license": "MIT",
   "engines": [
     {
       "name": "cordova",
-      "version": ">=6.0.0"
+      "version": ">=9.0.0"
     }
-  ]
+  ],
+  "author": "András Bártházi",
+  "license": "MIT"
 }
