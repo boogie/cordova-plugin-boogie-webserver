@@ -1,5 +1,10 @@
 package hu.barthazi.webserver;
 
+import android.content.Context;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
+import android.util.Base64;
+
 import org.apache.cordova.CallbackContext;
 import org.apache.cordova.CordovaPlugin;
 import org.apache.cordova.PluginResult;
@@ -10,6 +15,7 @@ import org.json.JSONObject;
 import fi.iki.elonen.NanoHTTPD;
 import fi.iki.elonen.NanoHTTPD.IHTTPSession;
 import fi.iki.elonen.NanoHTTPD.Response;
+import fi.iki.elonen.NanoWSD;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -18,15 +24,31 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 public class WebserverPlugin extends CordovaPlugin {
+
+    // Must stay under the socket read timeout the WS server is started with (5 s),
+    // or idle WebSocket connections get reaped between frames.
+    private static final long WS_PING_INTERVAL_MS = 3000;
 
     private NanoHTTPD server;
     private int serverPort;
     private volatile long requestTimeoutMs = 30000;
     private volatile CallbackContext requestCallback;
     private final Map<String, PendingRequest> pendingRequests = new ConcurrentHashMap<>();
+
+    private NanoWSD wsServer;
+    private int wsPort;
+    private volatile CallbackContext wsCallback;
+    private final Map<String, WsClient> wsClients = new ConcurrentHashMap<>();
+    private ScheduledExecutorService wsPinger;
+
+    private NsdManager nsdManager;
+    private NsdManager.RegistrationListener nsdListener;
 
     @Override
     public boolean execute(String action, JSONArray args, CallbackContext callbackContext) throws JSONException {
@@ -50,6 +72,24 @@ public class WebserverPlugin extends CordovaPlugin {
                 return true;
             case "isRunning":
                 callbackContext.sendPluginResult(new PluginResult(PluginResult.Status.OK, server != null));
+                return true;
+            case "onWebSocketEvent":
+                wsCallback = callbackContext;
+                PluginResult wsPending = new PluginResult(PluginResult.Status.NO_RESULT);
+                wsPending.setKeepCallback(true);
+                callbackContext.sendPluginResult(wsPending);
+                return true;
+            case "wsSend":
+                wsSend(args.getString(0), args.getString(1), callbackContext);
+                return true;
+            case "wsBroadcast":
+                wsBroadcast(args.getString(0), callbackContext);
+                return true;
+            case "wsClose":
+                wsClose(args.getString(0), args.optInt(1, 1000), args.optString(2, ""), callbackContext);
+                return true;
+            case "wsClients":
+                listWsClients(callbackContext);
                 return true;
             default:
                 return false;
@@ -79,12 +119,47 @@ public class WebserverPlugin extends CordovaPlugin {
         server = s;
         serverPort = port;
 
+        if (options.optBoolean("websocket", false)) {
+            int wsPortWanted = options.optInt("wsPort", port + 1);
+            wsPinger = Executors.newSingleThreadScheduledExecutor();
+            NanoWSD ws = new NanoWSD(wsPortWanted) {
+                @Override
+                protected WebSocket openWebSocket(IHTTPSession handshake) {
+                    return new WsClient(handshake);
+                }
+
+                @Override
+                protected Response serveHttp(IHTTPSession session) {
+                    return NanoHTTPD.newFixedLengthResponse(Response.Status.BAD_REQUEST,
+                            "text/plain", "WebSocket endpoint - connect with a ws:// client");
+                }
+            };
+            try {
+                ws.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false);
+            } catch (IOException e) {
+                stopServerInternal();
+                callback.error("Failed to start WebSocket server on port " + wsPortWanted + ": " + e.getMessage());
+                return;
+            }
+            wsServer = ws;
+            wsPort = wsPortWanted;
+        }
+
+        String advertiseName = options.optString("advertise", "");
+        if (!advertiseName.isEmpty()) {
+            registerNsd(advertiseName, port);
+        }
+
         try {
             String ip = getLocalIpAddress();
             JSONObject result = new JSONObject();
             result.put("ip", ip);
             result.put("port", port);
             result.put("url", "http://" + ip + ":" + port);
+            if (wsServer != null) {
+                result.put("wsPort", wsPort);
+                result.put("wsUrl", "ws://" + ip + ":" + wsPort);
+            }
             callback.success(result);
         } catch (JSONException e) {
             callback.error("Failed to build start result: " + e.getMessage());
@@ -153,6 +228,16 @@ public class WebserverPlugin extends CordovaPlugin {
     }
 
     private void stopServerInternal() {
+        unregisterNsd();
+        if (wsServer != null) {
+            wsServer.stop();
+            wsServer = null;
+        }
+        if (wsPinger != null) {
+            wsPinger.shutdownNow();
+            wsPinger = null;
+        }
+        wsClients.clear();
         if (server != null) {
             server.stop();
             server = null;
@@ -174,18 +259,219 @@ public class WebserverPlugin extends CordovaPlugin {
         callback.success("Response sent for " + requestId);
     }
 
+    private void wsSend(String clientId, String data, CallbackContext callback) {
+        WsClient client = wsClients.get(clientId);
+        if (client == null) {
+            callback.error("Unknown WebSocket clientId: " + clientId);
+            return;
+        }
+        try {
+            client.send(data);
+            callback.success();
+        } catch (IOException e) {
+            callback.error("Failed to send: " + e.getMessage());
+        }
+    }
+
+    private void wsBroadcast(String data, CallbackContext callback) {
+        int sent = 0;
+        for (WsClient client : wsClients.values()) {
+            try {
+                client.send(data);
+                sent++;
+            } catch (IOException ignored) {
+            }
+        }
+        callback.success(sent);
+    }
+
+    private void wsClose(String clientId, int code, String reason, CallbackContext callback) {
+        WsClient client = wsClients.get(clientId);
+        if (client == null) {
+            callback.error("Unknown WebSocket clientId: " + clientId);
+            return;
+        }
+        try {
+            NanoWSD.WebSocketFrame.CloseCode closeCode = NanoWSD.WebSocketFrame.CloseCode.find(code);
+            client.close(closeCode != null ? closeCode : NanoWSD.WebSocketFrame.CloseCode.NormalClosure, reason, false);
+            callback.success();
+        } catch (IOException e) {
+            callback.error("Failed to close: " + e.getMessage());
+        }
+    }
+
+    private void listWsClients(CallbackContext callback) {
+        JSONArray list = new JSONArray();
+        try {
+            for (WsClient client : wsClients.values()) {
+                list.put(client.describe());
+            }
+        } catch (JSONException e) {
+            callback.error(e.getMessage());
+            return;
+        }
+        callback.success(list);
+    }
+
+    private void emitWsEvent(String type, WsClient client, JSONObject extra) {
+        CallbackContext callback = wsCallback;
+        if (callback == null) {
+            return;
+        }
+        try {
+            JSONObject event = client.describe();
+            event.put("type", type);
+            if (extra != null) {
+                for (Iterator<String> it = extra.keys(); it.hasNext(); ) {
+                    String key = it.next();
+                    event.put(key, extra.get(key));
+                }
+            }
+            PluginResult result = new PluginResult(PluginResult.Status.OK, event);
+            result.setKeepCallback(true);
+            callback.sendPluginResult(result);
+        } catch (JSONException ignored) {
+        }
+    }
+
+    private void registerNsd(String name, int port) {
+        try {
+            NsdServiceInfo info = new NsdServiceInfo();
+            info.setServiceName(name);
+            info.setServiceType("_http._tcp.");
+            info.setPort(port);
+            nsdManager = (NsdManager) cordova.getContext().getSystemService(Context.NSD_SERVICE);
+            nsdListener = new NsdManager.RegistrationListener() {
+                @Override
+                public void onServiceRegistered(NsdServiceInfo serviceInfo) {
+                }
+
+                @Override
+                public void onRegistrationFailed(NsdServiceInfo serviceInfo, int errorCode) {
+                }
+
+                @Override
+                public void onServiceUnregistered(NsdServiceInfo serviceInfo) {
+                }
+
+                @Override
+                public void onUnregistrationFailed(NsdServiceInfo serviceInfo, int errorCode) {
+                }
+            };
+            nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, nsdListener);
+        } catch (Exception ignored) {
+            nsdListener = null;
+        }
+    }
+
+    private void unregisterNsd() {
+        if (nsdManager != null && nsdListener != null) {
+            try {
+                nsdManager.unregisterService(nsdListener);
+            } catch (Exception ignored) {
+            }
+        }
+        nsdListener = null;
+    }
+
     @Override
     public void onReset() {
-        // WebView navigated/reloaded: the JS callback id is dead, so a running server
-        // could only answer 504s. Stop it; the new page can start() again.
+        // WebView navigated/reloaded: the JS callback ids are dead, so a running
+        // server could only answer 504s. Stop it; the new page can start() again.
         stopServerInternal();
         requestCallback = null;
+        wsCallback = null;
     }
 
     @Override
     public void onDestroy() {
         stopServerInternal();
         requestCallback = null;
+        wsCallback = null;
+    }
+
+    // One connected WebSocket client. NanoWSD calls the onX hooks from its client
+    // thread; pings keep the socket alive across the server's read timeout.
+    private class WsClient extends NanoWSD.WebSocket {
+        final String id = UUID.randomUUID().toString();
+        private final String path;
+        private final String query;
+        private final String remoteAddress;
+        private ScheduledFuture<?> pingTask;
+
+        WsClient(IHTTPSession handshake) {
+            super(handshake);
+            this.path = handshake.getUri();
+            this.query = handshake.getQueryParameterString() != null ? handshake.getQueryParameterString() : "";
+            this.remoteAddress = handshake.getRemoteIpAddress();
+        }
+
+        JSONObject describe() throws JSONException {
+            JSONObject obj = new JSONObject();
+            obj.put("clientId", id);
+            obj.put("path", path);
+            obj.put("query", query);
+            obj.put("remoteAddress", remoteAddress);
+            return obj;
+        }
+
+        @Override
+        protected void onOpen() {
+            wsClients.put(id, this);
+            ScheduledExecutorService pinger = wsPinger;
+            if (pinger != null) {
+                pingTask = pinger.scheduleWithFixedDelay(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            ping(new byte[0]);
+                        } catch (IOException e) {
+                            // Dead socket; the read loop notices and fires onClose.
+                        }
+                    }
+                }, WS_PING_INTERVAL_MS, WS_PING_INTERVAL_MS, TimeUnit.MILLISECONDS);
+            }
+            emitWsEvent("open", this, null);
+        }
+
+        @Override
+        protected void onClose(NanoWSD.WebSocketFrame.CloseCode code, String reason, boolean initiatedByRemote) {
+            if (pingTask != null) {
+                pingTask.cancel(false);
+            }
+            wsClients.remove(id);
+            JSONObject extra = new JSONObject();
+            try {
+                extra.put("code", code != null ? code.getValue() : 1005);
+                extra.put("reason", reason != null ? reason : "");
+            } catch (JSONException ignored) {
+            }
+            emitWsEvent("close", this, extra);
+        }
+
+        @Override
+        protected void onMessage(NanoWSD.WebSocketFrame message) {
+            JSONObject extra = new JSONObject();
+            try {
+                if (message.getOpCode() == NanoWSD.WebSocketFrame.OpCode.Binary) {
+                    extra.put("data", Base64.encodeToString(message.getBinaryPayload(), Base64.NO_WRAP));
+                    extra.put("binary", true);
+                } else {
+                    extra.put("data", message.getTextPayload());
+                    extra.put("binary", false);
+                }
+            } catch (JSONException ignored) {
+            }
+            emitWsEvent("message", this, extra);
+        }
+
+        @Override
+        protected void onPong(NanoWSD.WebSocketFrame pong) {
+        }
+
+        @Override
+        protected void onException(IOException exception) {
+        }
     }
 
     private static JSONObject requestToJSON(IHTTPSession session, String id) throws JSONException {

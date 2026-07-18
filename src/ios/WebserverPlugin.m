@@ -17,6 +17,10 @@
 - (void)pluginInitialize {
     pendingRequests = [NSMutableDictionary dictionary];
     requestTimeout = 30.0;
+    wsClients = [NSMutableDictionary dictionary];
+    wsClientIds = [NSMutableDictionary dictionary];
+    wsClientMeta = [NSMutableDictionary dictionary];
+    wsPendingHandshakes = [NSMutableArray array];
 }
 
 - (void)start:(CDVInvokedUrlCommand*)command {
@@ -47,11 +51,17 @@
         }];
     }
 
+    NSMutableDictionary* serverOptions = [@{ GCDWebServerOption_Port: @(port),
+                                             GCDWebServerOption_BindToLocalhost: @NO,
+                                             GCDWebServerOption_AutomaticallySuspendInBackground: @NO } mutableCopy];
+    NSString* advertiseName = [options[@"advertise"] isKindOfClass:[NSString class]] ? options[@"advertise"] : nil;
+    if (advertiseName.length > 0) {
+        serverOptions[GCDWebServerOption_BonjourName] = advertiseName;
+        serverOptions[GCDWebServerOption_BonjourType] = @"_http._tcp";
+    }
+
     NSError* error = nil;
-    BOOL started = [webServer startWithOptions:@{ GCDWebServerOption_Port: @(port),
-                                                  GCDWebServerOption_BindToLocalhost: @NO,
-                                                  GCDWebServerOption_AutomaticallySuspendInBackground: @NO }
-                                         error:&error];
+    BOOL started = [webServer startWithOptions:serverOptions error:&error];
     if (!started) {
         webServer = nil;
         NSString* msg = [NSString stringWithFormat:@"Failed to start server on port %ld: %@",
@@ -62,10 +72,26 @@
     }
     serverPort = port;
 
+    if ([options[@"websocket"] boolValue]) {
+        NSInteger wsPort = [options[@"wsPort"] integerValue];
+        if (wsPort <= 0) wsPort = port + 1;
+        // PSWebSocketServer starts asynchronously; a port clash surfaces later via
+        // server:didFailWithError: (emitted to JS as a ws 'error' event).
+        wsServer = [PSWebSocketServer serverWithHost:nil port:wsPort];
+        wsServer.delegate = self;
+        wsServer.delegateQueue = dispatch_queue_create("hu.barthazi.webserver.ws", DISPATCH_QUEUE_SERIAL);
+        [wsServer start];
+        wsServerPort = wsPort;
+    }
+
     NSString* ip = [self getWiFiAddress];
-    NSDictionary* result = @{ @"ip": ip,
-                              @"port": @(port),
-                              @"url": [NSString stringWithFormat:@"http://%@:%ld", ip, (long)port] };
+    NSMutableDictionary* result = [@{ @"ip": ip,
+                                      @"port": @(port),
+                                      @"url": [NSString stringWithFormat:@"http://%@:%ld", ip, (long)port] } mutableCopy];
+    if (wsServer) {
+        result[@"wsPort"] = @(wsServerPort);
+        result[@"wsUrl"] = [NSString stringWithFormat:@"ws://%@:%ld", ip, (long)wsServerPort];
+    }
     CDVPluginResult* res = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:result];
     [self.commandDelegate sendPluginResult:res callbackId:command.callbackId];
 }
@@ -167,6 +193,16 @@
         }
         [pendingRequests removeAllObjects];
     }
+    if (wsServer) {
+        [wsServer stop];
+        wsServer = nil;
+    }
+    @synchronized (self) {
+        [wsClients removeAllObjects];
+        [wsClientIds removeAllObjects];
+        [wsClientMeta removeAllObjects];
+        [wsPendingHandshakes removeAllObjects];
+    }
     if (webServer) {
         if (webServer.isRunning) [webServer stop];
         webServer = nil;
@@ -206,16 +242,191 @@
     [self.commandDelegate sendPluginResult:res callbackId:command.callbackId];
 }
 
+- (void)onWebSocketEvent:(CDVInvokedUrlCommand*)command {
+    wsCallbackId = command.callbackId;
+    CDVPluginResult* res = [CDVPluginResult resultWithStatus:CDVCommandStatus_NO_RESULT];
+    [res setKeepCallbackAsBool:YES];
+    [self.commandDelegate sendPluginResult:res callbackId:command.callbackId];
+}
+
+- (void)wsSend:(CDVInvokedUrlCommand*)command {
+    NSString* clientId = command.arguments[0];
+    NSString* data = command.arguments[1];
+    PSWebSocket* socket;
+    @synchronized (self) {
+        socket = wsClients[clientId];
+    }
+    if (!socket) {
+        CDVPluginResult* err = [CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR
+                                                 messageAsString:[NSString stringWithFormat:@"Unknown WebSocket clientId: %@", clientId]];
+        [self.commandDelegate sendPluginResult:err callbackId:command.callbackId];
+        return;
+    }
+    [socket send:data];
+    CDVPluginResult* res = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK];
+    [self.commandDelegate sendPluginResult:res callbackId:command.callbackId];
+}
+
+- (void)wsBroadcast:(CDVInvokedUrlCommand*)command {
+    NSString* data = command.arguments[0];
+    NSArray<PSWebSocket*>* sockets;
+    @synchronized (self) {
+        sockets = wsClients.allValues;
+    }
+    for (PSWebSocket* socket in sockets) {
+        [socket send:data];
+    }
+    CDVPluginResult* res = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsInt:(int)sockets.count];
+    [self.commandDelegate sendPluginResult:res callbackId:command.callbackId];
+}
+
+- (void)wsClose:(CDVInvokedUrlCommand*)command {
+    NSString* clientId = command.arguments[0];
+    NSInteger code = [command.arguments[1] isKindOfClass:[NSNumber class]] ? [command.arguments[1] integerValue] : 1000;
+    NSString* reason = [command.arguments[2] isKindOfClass:[NSString class]] ? command.arguments[2] : @"";
+    PSWebSocket* socket;
+    @synchronized (self) {
+        socket = wsClients[clientId];
+    }
+    if (!socket) {
+        CDVPluginResult* err = [CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR
+                                                 messageAsString:[NSString stringWithFormat:@"Unknown WebSocket clientId: %@", clientId]];
+        [self.commandDelegate sendPluginResult:err callbackId:command.callbackId];
+        return;
+    }
+    [socket closeWithCode:code reason:reason];
+    CDVPluginResult* res = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK];
+    [self.commandDelegate sendPluginResult:res callbackId:command.callbackId];
+}
+
+- (void)wsClients:(CDVInvokedUrlCommand*)command {
+    NSMutableArray* list = [NSMutableArray array];
+    @synchronized (self) {
+        for (NSString* clientId in wsClients) {
+            NSValue* key = [NSValue valueWithNonretainedObject:wsClients[clientId]];
+            NSDictionary* meta = wsClientMeta[key];
+            [list addObject:@{ @"clientId": clientId,
+                               @"path": meta[@"path"] ?: @"",
+                               @"query": meta[@"query"] ?: @"",
+                               @"remoteAddress": @"" }];
+        }
+    }
+    CDVPluginResult* res = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsArray:list];
+    [self.commandDelegate sendPluginResult:res callbackId:command.callbackId];
+}
+
+- (void)emitWsEventType:(NSString*)type clientId:(NSString*)clientId meta:(NSDictionary*)meta extra:(NSDictionary*)extra {
+    if (!wsCallbackId) return;
+    NSMutableDictionary* event = [NSMutableDictionary dictionary];
+    event[@"type"] = type;
+    if (clientId) event[@"clientId"] = clientId;
+    event[@"path"] = meta[@"path"] ?: @"";
+    event[@"query"] = meta[@"query"] ?: @"";
+    event[@"remoteAddress"] = @"";
+    if (extra) [event addEntriesFromDictionary:extra];
+    CDVPluginResult* result = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:event];
+    [result setKeepCallbackAsBool:YES];
+    [self.commandDelegate sendPluginResult:result callbackId:wsCallbackId];
+}
+
+#pragma mark - PSWebSocketServerDelegate
+
+- (void)serverDidStart:(PSWebSocketServer *)server {
+}
+
+- (void)serverDidStop:(PSWebSocketServer *)server {
+}
+
+- (void)server:(PSWebSocketServer *)server didFailWithError:(NSError *)error {
+    [self emitWsEventType:@"error" clientId:nil meta:nil
+                    extra:@{ @"message": error.localizedDescription ?: @"WebSocket server error" }];
+}
+
+- (BOOL)server:(PSWebSocketServer *)server acceptWebSocketWithRequest:(NSURLRequest *)request {
+    // Delegate calls arrive on one serial queue and handshakes complete in accept
+    // order, so a FIFO pairs each accepted request with the next webSocketDidOpen —
+    // that's how path/query reach the open event (PSWebSocket has no request property).
+    @synchronized (self) {
+        [wsPendingHandshakes addObject:request];
+    }
+    return YES;
+}
+
+- (void)server:(PSWebSocketServer *)server webSocketDidOpen:(PSWebSocket *)webSocket {
+    NSURLRequest* handshake = nil;
+    @synchronized (self) {
+        handshake = wsPendingHandshakes.firstObject;
+        if (handshake) [wsPendingHandshakes removeObjectAtIndex:0];
+    }
+    NSString* clientId = [[NSUUID UUID] UUIDString];
+    NSValue* key = [NSValue valueWithNonretainedObject:webSocket];
+    NSDictionary* meta = @{ @"path": handshake.URL.path ?: @"",
+                            @"query": handshake.URL.query ?: @"" };
+    @synchronized (self) {
+        wsClients[clientId] = webSocket;
+        wsClientIds[key] = clientId;
+        wsClientMeta[key] = meta;
+    }
+    [self emitWsEventType:@"open" clientId:clientId meta:meta extra:nil];
+}
+
+- (void)server:(PSWebSocketServer *)server webSocket:(PSWebSocket *)webSocket didReceiveMessage:(id)message {
+    NSString* clientId;
+    NSDictionary* meta;
+    NSValue* key = [NSValue valueWithNonretainedObject:webSocket];
+    @synchronized (self) {
+        clientId = wsClientIds[key];
+        meta = wsClientMeta[key];
+    }
+    if (!clientId) return;
+    NSDictionary* extra;
+    if ([message isKindOfClass:[NSData class]]) {
+        extra = @{ @"data": [(NSData*)message base64EncodedStringWithOptions:0], @"binary": @YES };
+    } else {
+        extra = @{ @"data": [message description] ?: @"", @"binary": @NO };
+    }
+    [self emitWsEventType:@"message" clientId:clientId meta:meta extra:extra];
+}
+
+- (void)server:(PSWebSocketServer *)server webSocket:(PSWebSocket *)webSocket didCloseWithCode:(NSInteger)code reason:(NSString *)reason wasClean:(BOOL)wasClean {
+    [self removeWebSocket:webSocket code:code reason:reason ?: @""];
+}
+
+- (void)server:(PSWebSocketServer *)server webSocket:(PSWebSocket *)webSocket didFailWithError:(NSError *)error {
+    // Abnormal termination: PocketSocket fires this instead of didClose.
+    [self removeWebSocket:webSocket code:1006 reason:error.localizedDescription ?: @""];
+}
+
+- (void)removeWebSocket:(PSWebSocket*)webSocket code:(NSInteger)code reason:(NSString*)reason {
+    NSString* clientId;
+    NSDictionary* meta;
+    NSValue* key = [NSValue valueWithNonretainedObject:webSocket];
+    @synchronized (self) {
+        clientId = wsClientIds[key];
+        meta = wsClientMeta[key];
+        if (clientId) {
+            [wsClients removeObjectForKey:clientId];
+            [wsClientIds removeObjectForKey:key];
+            [wsClientMeta removeObjectForKey:key];
+        }
+    }
+    if (!clientId) return;
+    [self emitWsEventType:@"close" clientId:clientId meta:meta
+                    extra:@{ @"code": @(code), @"reason": reason }];
+}
+
 - (void)onReset {
-    // WebView navigated/reloaded: the JS callback id is dead, so a running server
+    // WebView navigated/reloaded: the JS callback ids are dead, so a running server
     // could only answer 504s. Stop it; the new page can start() again.
     [self stopServerInternal];
     requestCallbackId = nil;
+    wsCallbackId = nil;
 }
 
 - (void)dispose {
     [self stopServerInternal];
     requestCallbackId = nil;
+    wsCallbackId = nil;
     [super dispose];
 }
 

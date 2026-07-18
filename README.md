@@ -4,15 +4,17 @@
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![tests](https://img.shields.io/badge/tests-node--test-brightgreen)
 
-A **local HTTP server** for Cordova apps, on **Android and iOS**. Incoming requests are
-handed to JavaScript, and whatever your handler returns is sent back as the HTTP
-response — useful for inter-app communication, companion devices (e.g. a watch), or
-serving other devices on the LAN, entirely offline.
+A **local HTTP + WebSocket server** for Cordova apps, on **Android and iOS**. Incoming
+requests are handed to JavaScript, and whatever your handler returns is sent back as
+the HTTP response; connected WebSocket clients get pushed events. Comes with a tiny
+Express-style **router** and **mDNS/Bonjour advertising** — useful for inter-app
+communication, companion devices (e.g. a watch), or serving other devices on the LAN,
+entirely offline.
 
 A fork of [benkesmith-local-webserver](https://github.com/ragcsalo/benkesmith-local-webserver)
-by Benke Smith — same minimal-dependency approach (direct Java / Objective-C on top of
-NanoHTTPD and GCDWebServer, no Swift, no build steps), with a Promise-based API, all
-HTTP methods on both platforms, real error reporting, and tests.
+by Benke Smith — same minimal-dependency approach (direct Java / Objective-C, no
+Swift, no build steps), with a Promise-based API, all HTTP methods on both platforms,
+real error reporting, and tests.
 
 ## Why
 
@@ -39,14 +41,15 @@ cordova plugin add /path/to/cordova-plugin-boogie-webserver
 That's all — `plugin.xml` wires everything:
 
 - **Android:** copies `WebserverPlugin.java` into the app, adds the
-  `org.nanohttpd:nanohttpd:2.3.1` dependency (from `mavenCentral()`, which Cordova's
-  `repositories.gradle` already includes), and registers the `WebserverPlugin` feature
-  in `config.xml`.
-- **iOS:** copies `WebserverPlugin.{h,m}`, adds the CocoaPods dependency
-  `GCDWebServer ~> 3.5.4`, registers the feature, and adds the `Info.plist` entries for
-  plain-HTTP localhost loads and iOS 14+ local-network access. After
-  `cordova plugin add`, run `cordova prepare ios` (or `pod install` in `platforms/ios`)
-  to fetch the pod.
+  `org.nanohttpd:nanohttpd` + `nanohttpd-websocket` dependencies (from
+  `mavenCentral()`, which Cordova's `repositories.gradle` already includes), and
+  registers the `WebserverPlugin` feature in `config.xml`.
+- **iOS:** copies `WebserverPlugin.{h,m}`, adds the CocoaPods dependencies
+  `GCDWebServer ~> 3.5.4` (HTTP) and `PocketSocket ~> 1.0.1` (WebSocket —
+  GCDWebServer has none), registers the feature, and adds the `Info.plist` entries
+  for plain-HTTP localhost loads and iOS 14+ local-network access. After
+  `cordova plugin add`, run `cordova prepare ios` (or `pod install` in
+  `platforms/ios`) to fetch the pods.
 
 ## JavaScript API
 
@@ -79,10 +82,14 @@ await boogieWebserver.stop();
 
 ### `start(options)`
 
-`options` is `{ port, timeout }` (or a bare port number). `port` defaults to `8080`;
-`timeout` is the per-request answer deadline in milliseconds, default `30000` — a
-request your handler never answers gets a `504` after that. Resolves
-`{ ip, port, url }`; rejects if the server is already running or the port is taken.
+`options` is `{ port, timeout, websocket, wsPort, advertise }` (or a bare port
+number). `port` defaults to `8080`; `timeout` is the per-request answer deadline in
+milliseconds, default `30000` — a request your handler never answers gets a `504`
+after that. `websocket: true` also starts a WebSocket server on `wsPort` (default
+`port + 1`). `advertise: true` (or a name string) registers the server via
+mDNS/Bonjour as `_http._tcp` so LAN clients can discover it. Resolves
+`{ ip, port, url }` plus `{ wsPort, wsUrl }` when WebSocket is enabled; rejects if
+the server is already running or a port is taken.
 
 ### `onRequest(handler)`
 
@@ -127,6 +134,102 @@ don't hang. `isRunning()` resolves a boolean.
 Low-level escape hatch behind `respond()`; useful if you route `requestId`s through
 your own queue.
 
+## Router
+
+A tiny Express-style router (pure JS, ships with the plugin) that plugs into
+`onRequest`:
+
+```js
+const router = new boogieWebserver.Router({ cors: true });
+
+router.get('/api/v1/devices', () => ({ status: 200, body: devices }));
+router.post('/api/v1/devices/:id/message', async (req) => {
+  await send(req.params.id, req.json());
+  return { status: 202, body: { ok: true } };
+});
+router.get('/static/*', (req) => serve(req.params.wildcard));
+router.notFound((req) => ({ status: 404, body: { error: 'no ' + req.path } }));
+
+boogieWebserver.onRequest(router.dispatch);
+```
+
+- `router.get/post/put/delete/patch/options/head/any(pattern, handler)` — chainable;
+  first matching route wins, in registration order.
+- Patterns: `:name` captures a segment into `req.params`, a trailing `*` collects the
+  rest into `req.params.wildcard`.
+- Handlers additionally get `req.queryParams` (parsed query string) and `req.json()`
+  (parsed body; throws on invalid JSON → automatic `500`).
+- `{ cors: true }` answers `OPTIONS` preflights automatically and adds
+  `Access-Control-Allow-Origin: *` to responses (unless a handler set its own).
+- No middleware chain — exactly one handler runs per request; wrap handlers for
+  cross-cutting concerns like auth (see `docs/api-design.md`).
+
+## WebSocket
+
+Start with `websocket: true`, then:
+
+```js
+const { wsUrl } = await boogieWebserver.start({ port: 8080, websocket: true });
+
+boogieWebserver.onWebSocket({
+  open(client) {
+    console.log(client.clientId, 'connected at', client.path, client.query);
+    client.send({ type: 'hello' });                  // objects are JSON-stringified
+  },
+  message(client, data, { binary }) {
+    // data is a string (base64 when binary is true)
+  },
+  close(client, code, reason) {},
+  error(message) {}                                   // server-level errors (iOS: late port clash)
+});
+
+await boogieWebserver.wsBroadcast({ type: 'event', event: 'device.button' });
+await boogieWebserver.wsSend(clientId, 'text');
+await boogieWebserver.wsClose(clientId, 4001, 'bye');
+const clients = await boogieWebserver.wsClients();    // [{clientId, path, query, remoteAddress}]
+```
+
+The `client` object keeps its identity across events, so you can hang state off it.
+The native side pings clients every few seconds; you don't need an app-level
+heartbeat.
+
+Platform notes:
+
+- The WS server listens on its **own port** (`wsPort`, default `port + 1`) on both
+  platforms — always use the `wsUrl` that `start()` resolves.
+- Android uses NanoHTTPD's `NanoWSD`; iOS uses PocketSocket (GCDWebServer has no
+  WebSocket support). On iOS `remoteAddress` is empty and `path`/`query` are
+  best-effort (paired from the handshake FIFO); on Android all fields are exact.
+- On iOS a WS port clash is reported asynchronously via the `error` handler, not as a
+  `start()` rejection.
+
+### Why `ws://` and not `wss://`
+
+Certificates vouch for names, and a LAN IP has none a public CA will sign — so `wss:`
+on a phone-hosted server means self-signed certs every client must be coaxed into
+trusting. The pragmatic stance: plain `ws://`, treat the LAN as hostile anyway (auth
+token on every request/connection), and terminate TLS in front if a deployment truly
+needs wire encryption. `docs/api-design.md` covers this in more depth.
+
+## Discovery — finding the phone on the LAN
+
+- `start({ advertise: 'MyApp' })` registers the HTTP server via **mDNS/Bonjour**
+  (`MyApp._http._tcp.local`) using NsdManager on Android and GCDWebServer's Bonjour
+  support on iOS. Any zeroconf client resolves it to IP + port: `dns-sd -B _http._tcp`
+  (macOS), Avahi (Linux), `NWBrowser` (iOS), `NsdManager` (Android),
+  `cordova-plugin-zeroconf` (another Cordova app).
+- Fallback for multicast-blocking networks: render the `url` from `start()` as a QR
+  code in your app — it doubles as the auth handshake if you embed a token.
+- More options (UDP beacon, cloud rendezvous) in `docs/api-design.md`.
+
+## Designing your app's API
+
+`docs/api-design.md` is a worked guide for exposing a quality API to other apps on
+the phone or LAN instead of an ad-hoc one: a self-describing root descriptor,
+resource/status-code/pagination conventions, sync vs async endpoints, the 202 + task
++ WS-event pattern for long-running work, event envelope/subscription design, auth on
+untrusted LANs, and a complete worked example (a notes app).
+
 ## Behavior notes
 
 - **One handler, held-open requests.** Each request blocks a native worker thread
@@ -161,6 +264,10 @@ your own queue.
   new; the server shuts down on WebView reload instead of leaking.
 - Requests look the same on both platforms (`remoteAddress`, `query`, `body`
   everywhere); body is captured for `PATCH`/`DELETE` too.
+- **WebSocket server** (NanoWSD on Android, PocketSocket on iOS) with
+  send/broadcast/close/client-listing and keepalive pings.
+- **Express-style router** with path params, wildcards, query/body parsing, and CORS.
+- **mDNS/Bonjour advertising** (`advertise` option) for LAN discovery.
 - Tests (`npm test`, plain `node:test`, no dependencies) and GitHub Actions CI.
 
 ## Tests
@@ -181,9 +288,11 @@ names).
 plugin.xml            — Cordova manifest (android + ios platforms, deps, Info.plist)
 package.json          — npm/cordova metadata, npm test
 www/webserver.js      — the JS bridge (global: boogieWebserver)
-src/android/WebserverPlugin.java   — native Android (NanoHTTPD)
-src/ios/WebserverPlugin.{h,m}      — native iOS (GCDWebServer)
-tests/                — node:test suite (JS bridge + plugin structure)
+www/router.js         — the Express-style router (boogieWebserver.Router)
+src/android/WebserverPlugin.java   — native Android (NanoHTTPD + NanoWSD + NsdManager)
+src/ios/WebserverPlugin.{h,m}      — native iOS (GCDWebServer + PocketSocket + Bonjour)
+docs/api-design.md    — guide: designing an app-local API on top of the plugin
+tests/                — node:test suite (JS bridge + router + plugin structure)
 ```
 
 The Java package is `hu.barthazi.webserver`; the iOS class is `WebserverPlugin`.

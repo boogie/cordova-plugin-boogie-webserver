@@ -2,11 +2,11 @@
 <plugin xmlns="http://apache.org/cordova/ns/plugins/1.0"
         xmlns:android="http://schemas.android.com/apk/res/android"
         id="cordova-plugin-boogie-webserver"
-        version="1.0.0">
+        version="1.1.0">
     <name>Boogie Local Webserver</name>
-    <description>Local HTTP server for Cordova apps (Android + iOS) — incoming requests are handled in JavaScript. Promise-based fork of benkesmith-local-webserver with all HTTP methods, configurable timeouts, and real error reporting. JS global: boogieWebserver.</description>
+    <description>Local HTTP + WebSocket server for Cordova apps (Android + iOS) — incoming requests are handled in JavaScript, with an Express-style router and mDNS/Bonjour advertising. Promise-based fork of benkesmith-local-webserver. JS global: boogieWebserver.</description>
     <license>MIT</license>
-    <keywords>cordova,webserver,http,server,local,offline</keywords>
+    <keywords>cordova,webserver,http,websocket,server,local,offline</keywords>
 
     <engines>
         <engine name="cordova" version=">=9.0.0" />
@@ -15,6 +15,8 @@
     <js-module src="www/webserver.js" name="webserver">
         <clobbers target="boogieWebserver" />
     </js-module>
+
+    <js-module src="www/router.js" name="router" />
 
     <!-- ============================ Android ============================ -->
     <platform name="android">
@@ -26,9 +28,11 @@
 
         <source-file src="src/android/WebserverPlugin.java" target-dir="src/hu/barthazi/webserver" />
 
-        <!-- Embedded HTTP server (single small JAR from Maven Central; mavenCentral()
-             is already in Cordova's repositories.gradle). -->
+        <!-- Embedded HTTP server (small JARs from Maven Central; mavenCentral() is
+             already in Cordova's repositories.gradle). The websocket artifact carries
+             NanoWSD for the WebSocket listener. -->
         <framework src="org.nanohttpd:nanohttpd:2.3.1" type="gradleReference" />
+        <framework src="org.nanohttpd:nanohttpd-websocket:2.3.1" type="gradleReference" />
     </platform>
 
     <!-- ============================== iOS ============================== -->
@@ -42,15 +46,17 @@
         <header-file src="src/ios/WebserverPlugin.h" />
         <source-file src="src/ios/WebserverPlugin.m" />
 
-        <!-- Embedded HTTP server via CocoaPods. Plain Objective-C, no use-frameworks
-             needed. After `cordova plugin add`, run `cordova prepare ios` (or
-             `pod install` in platforms/ios) to fetch the pod. -->
+        <!-- Embedded HTTP server (GCDWebServer) + WebSocket server (PocketSocket —
+             GCDWebServer has no WebSocket support). Both plain Objective-C, no
+             use-frameworks needed. After `cordova plugin add`, run
+             `cordova prepare ios` (or `pod install` in platforms/ios) to fetch. -->
         <podspec>
             <config>
                 <source url="https://cdn.cocoapods.org/" />
             </config>
             <pods>
                 <pod name="GCDWebServer" spec="~> 3.5.4" />
+                <pod name="PocketSocket" spec="~> 1.0.1" />
             </pods>
         </podspec>
 

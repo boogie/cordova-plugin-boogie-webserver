@@ -7,6 +7,7 @@
 // after the configured timeout.
 
 var exec = require('cordova/exec');
+var Router = require('./router');
 var SERVICE = 'WebserverPlugin';
 
 function callNative(action, args) {
@@ -74,17 +75,48 @@ function dispatchToHandler(handler, req) {
   }
 }
 
+// One wrapper object per WebSocket client, shared across open/message/close events so
+// handlers can key state off the object identity.
+var wsClientCache = {};
+
+function makeWsClient(event) {
+  var client = wsClientCache[event.clientId];
+  if (!client) {
+    client = {
+      clientId: event.clientId,
+      path: event.path || '',
+      query: event.query || '',
+      remoteAddress: event.remoteAddress || '',
+      send: function (data) { return boogieWebserver.wsSend(client.clientId, data); },
+      close: function (code, reason) { return boogieWebserver.wsClose(client.clientId, code, reason); }
+    };
+    wsClientCache[event.clientId] = client;
+  }
+  return client;
+}
+
 var boogieWebserver = {
-  // Start the server. Accepts {port, timeout} (or a bare port number; timeout is per
-  // request, in ms). Resolves {ip, port, url} — url is the LAN address other devices
-  // can reach. Rejects if the server is already running or the port is taken.
+  // Start the server. Accepts {port, timeout, websocket, wsPort, advertise} (or a
+  // bare port number). timeout is per request, in ms. websocket:true also starts a
+  // WebSocket server on wsPort (default port+1). advertise: true or a name string
+  // registers the server via mDNS/Bonjour (_http._tcp) so LAN clients can find it.
+  // Resolves {ip, port, url} plus {wsPort, wsUrl} when websocket is enabled. Rejects
+  // if the server is already running or a port is taken.
   start: function (options) {
     if (typeof options === 'number') options = { port: options };
     options = options || {};
-    return callNative('start', [{
+    var payload = {
       port: typeof options.port === 'number' ? options.port : 8080,
-      timeout: typeof options.timeout === 'number' ? options.timeout : 30000
-    }]);
+      timeout: typeof options.timeout === 'number' ? options.timeout : 30000,
+      websocket: !!options.websocket
+    };
+    if (payload.websocket) {
+      payload.wsPort = typeof options.wsPort === 'number' ? options.wsPort : payload.port + 1;
+    }
+    if (options.advertise) {
+      payload.advertise = options.advertise === true ? 'boogie-webserver' : String(options.advertise);
+    }
+    return callNative('start', [payload]);
   },
 
   // Stop the server. Idempotent: resolves even if the server is not running. Pending
@@ -112,7 +144,52 @@ var boogieWebserver = {
   // objects go through this.
   sendResponse: function (requestId, response) {
     return callNative('sendResponse', [requestId, normalizeResponse(response)]);
-  }
+  },
+
+  // Register WebSocket handlers: {open(client), message(client, data, {binary}),
+  // close(client, code, reason), error(message)} — all optional; calling again
+  // replaces them. client is {clientId, path, query, remoteAddress, send, close} and
+  // keeps its identity across events. Binary frames arrive base64-encoded with
+  // binary: true.
+  onWebSocket: function (handlers) {
+    handlers = handlers || {};
+    exec(function (event) {
+      if (event.type === 'error') {
+        if (handlers.error) handlers.error(event.message);
+        return;
+      }
+      var client = makeWsClient(event);
+      if (event.type === 'open') {
+        if (handlers.open) handlers.open(client);
+      } else if (event.type === 'message') {
+        if (handlers.message) handlers.message(client, event.data, { binary: !!event.binary });
+      } else if (event.type === 'close') {
+        delete wsClientCache[event.clientId];
+        if (handlers.close) handlers.close(client, event.code, event.reason);
+      }
+    }, null, SERVICE, 'onWebSocketEvent', []);
+  },
+
+  // Send to one client. Non-string data is JSON-stringified.
+  wsSend: function (clientId, data) {
+    return callNative('wsSend', [clientId, typeof data === 'string' ? data : JSON.stringify(data)]);
+  },
+
+  // Send to every connected client. Resolves the number of clients reached.
+  wsBroadcast: function (data) {
+    return callNative('wsBroadcast', [typeof data === 'string' ? data : JSON.stringify(data)]);
+  },
+
+  wsClose: function (clientId, code, reason) {
+    return callNative('wsClose', [clientId, typeof code === 'number' ? code : 1000, reason || '']);
+  },
+
+  // Resolves [{clientId, path, query, remoteAddress}] for the connected clients.
+  wsClients: function () {
+    return callNative('wsClients', []);
+  },
+
+  Router: Router
 };
 
 module.exports = boogieWebserver;

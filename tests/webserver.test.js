@@ -13,7 +13,7 @@ test('start() uses defaults and resolves the native result', async () => {
   assert.equal(calls.length, 1);
   assert.equal(calls[0].service, SERVICE);
   assert.equal(calls[0].action, 'start');
-  assert.deepEqual(calls[0].args, [{ port: 8080, timeout: 30000 }]);
+  assert.deepEqual(calls[0].args, [{ port: 8080, timeout: 30000, websocket: false }]);
 
   const nativeResult = { ip: '192.168.1.10', port: 8080, url: 'http://192.168.1.10:8080' };
   calls[0].success(nativeResult);
@@ -23,13 +23,13 @@ test('start() uses defaults and resolves the native result', async () => {
 test('start(port) accepts a bare port number', () => {
   const webserver = loadPlugin();
   webserver.start(1234);
-  assert.deepEqual(calls[0].args, [{ port: 1234, timeout: 30000 }]);
+  assert.deepEqual(calls[0].args, [{ port: 1234, timeout: 30000, websocket: false }]);
 });
 
 test('start({port, timeout}) passes options through', () => {
   const webserver = loadPlugin();
   webserver.start({ port: 9000, timeout: 5000 });
-  assert.deepEqual(calls[0].args, [{ port: 9000, timeout: 5000 }]);
+  assert.deepEqual(calls[0].args, [{ port: 9000, timeout: 5000, websocket: false }]);
 });
 
 test('start() rejects on native error', async () => {
@@ -182,4 +182,123 @@ test('sendResponse coerces header values to strings', () => {
   const webserver = loadPlugin();
   webserver.sendResponse('r12', { body: 'x', headers: { 'X-Count': 42 } });
   assert.deepEqual(calls[0].args[1].headers, { 'X-Count': '42' });
+});
+
+test('start({websocket: true}) defaults wsPort to port+1', () => {
+  const webserver = loadPlugin();
+  webserver.start({ port: 9000, websocket: true });
+  assert.deepEqual(calls[0].args, [{ port: 9000, timeout: 30000, websocket: true, wsPort: 9001 }]);
+});
+
+test('start() passes an explicit wsPort and advertise name', () => {
+  const webserver = loadPlugin();
+  webserver.start({ websocket: true, wsPort: 9100, advertise: 'my-app' });
+  assert.deepEqual(calls[0].args, [{ port: 8080, timeout: 30000, websocket: true, wsPort: 9100, advertise: 'my-app' }]);
+});
+
+test('start({advertise: true}) uses the default service name', () => {
+  const webserver = loadPlugin();
+  webserver.start({ advertise: true });
+  assert.equal(calls[0].args[0].advertise, 'boogie-webserver');
+  assert.equal(calls[0].args[0].websocket, false);
+  assert.equal('wsPort' in calls[0].args[0], false);
+});
+
+test('onWebSocket dispatches open/message/close with one client object', () => {
+  const webserver = loadPlugin();
+  const events = [];
+  webserver.onWebSocket({
+    open: (client) => events.push(['open', client]),
+    message: (client, data, opts) => events.push(['message', client, data, opts]),
+    close: (client, code, reason) => events.push(['close', client, code, reason])
+  });
+
+  assert.equal(calls[0].action, 'onWebSocketEvent');
+  const emit = calls[0].success;
+  emit({ type: 'open', clientId: 'c1', path: '/ws', query: 'token=abc', remoteAddress: '10.0.0.5' });
+  emit({ type: 'message', clientId: 'c1', data: 'hello', binary: false });
+  emit({ type: 'close', clientId: 'c1', code: 1000, reason: 'bye' });
+
+  assert.equal(events.length, 3);
+  const client = events[0][1];
+  assert.equal(client.clientId, 'c1');
+  assert.equal(client.path, '/ws');
+  assert.equal(client.query, 'token=abc');
+  assert.equal(events[1][1], client, 'same client object across events');
+  assert.deepEqual(events[1].slice(2), ['hello', { binary: false }]);
+  assert.deepEqual(events[2].slice(2), [1000, 'bye']);
+});
+
+test('ws client cache resets after close', () => {
+  const webserver = loadPlugin();
+  const seen = [];
+  webserver.onWebSocket({ open: (client) => seen.push(client) });
+  const emit = calls[0].success;
+  emit({ type: 'open', clientId: 'c1', path: '/a' });
+  emit({ type: 'close', clientId: 'c1', code: 1000, reason: '' });
+  emit({ type: 'open', clientId: 'c1', path: '/b' });
+  assert.notEqual(seen[0], seen[1]);
+  assert.equal(seen[1].path, '/b');
+});
+
+test('client.send and client.close call the ws actions', () => {
+  const webserver = loadPlugin();
+  let client;
+  webserver.onWebSocket({ open: (c) => { client = c; } });
+  calls[0].success({ type: 'open', clientId: 'c9' });
+
+  client.send({ hello: 1 });
+  assert.equal(calls[1].action, 'wsSend');
+  assert.deepEqual(calls[1].args, ['c9', '{"hello":1}']);
+
+  client.close(4000, 'done');
+  assert.equal(calls[2].action, 'wsClose');
+  assert.deepEqual(calls[2].args, ['c9', 4000, 'done']);
+});
+
+test('ws error events reach the error handler without a client', () => {
+  const webserver = loadPlugin();
+  const errors = [];
+  webserver.onWebSocket({ error: (message) => errors.push(message) });
+  calls[0].success({ type: 'error', message: 'port in use' });
+  assert.deepEqual(errors, ['port in use']);
+});
+
+test('wsSend keeps strings and stringifies objects', () => {
+  const webserver = loadPlugin();
+  webserver.wsSend('c1', 'plain');
+  assert.deepEqual(calls[0].args, ['c1', 'plain']);
+  webserver.wsSend('c1', { a: 1 });
+  assert.deepEqual(calls[1].args, ['c1', '{"a":1}']);
+});
+
+test('wsBroadcast resolves the native count', async () => {
+  const webserver = loadPlugin();
+  const promise = webserver.wsBroadcast({ event: 'tick' });
+  assert.equal(calls[0].action, 'wsBroadcast');
+  assert.deepEqual(calls[0].args, ['{"event":"tick"}']);
+  calls[0].success(3);
+  assert.equal(await promise, 3);
+});
+
+test('wsClose fills default code and reason', () => {
+  const webserver = loadPlugin();
+  webserver.wsClose('c1');
+  assert.deepEqual(calls[0].args, ['c1', 1000, '']);
+});
+
+test('wsClients resolves the client list', async () => {
+  const webserver = loadPlugin();
+  const promise = webserver.wsClients();
+  assert.equal(calls[0].action, 'wsClients');
+  const list = [{ clientId: 'c1', path: '/ws', query: '', remoteAddress: '10.0.0.5' }];
+  calls[0].success(list);
+  assert.deepEqual(await promise, list);
+});
+
+test('Router is exported on the plugin object', () => {
+  const webserver = loadPlugin();
+  const router = new webserver.Router();
+  router.get('/x', () => ({ status: 200, body: 'x' }));
+  assert.equal(router.dispatch({ method: 'GET', path: '/x', query: '', headers: {}, body: '' }).body, 'x');
 });
