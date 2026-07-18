@@ -70,6 +70,17 @@ version numbers — that is what lets you ship capabilities gradually and lets o
 clients keep working. A client that just resolved your server via discovery calls
 this endpoint first to confirm it found the right thing.
 
+Liveness comes in two layers, and they answer different questions:
+
+1. `GET /__boogie/ping` — answered by the plugin's native side, works even before
+   your JS registered a handler. Its `handler` field says whether the app is ready.
+   This is the "is anything alive on this port" probe.
+2. `GET /api/v1` — answered by *your* code. This is the "is it my app, and what can
+   it do" handshake.
+
+A well-behaved client checks them in that order and treats a ping that succeeds with
+`"handler": false` as "found it, retry shortly".
+
 ## Resource design
 
 - **Plural nouns, lowercase paths**: `/api/v1/notes`, `/api/v1/notes/:id`. Verbs only

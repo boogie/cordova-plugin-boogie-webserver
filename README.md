@@ -82,14 +82,30 @@ await boogieWebserver.stop();
 
 ### `start(options)`
 
-`options` is `{ port, timeout, websocket, wsPort, advertise }` (or a bare port
+`options` is `{ port, timeout, websocket, wsPort, advertise, ping }` (or a bare port
 number). `port` defaults to `8080`; `timeout` is the per-request answer deadline in
 milliseconds, default `30000` — a request your handler never answers gets a `504`
 after that. `websocket: true` also starts a WebSocket server on `wsPort` (default
 `port + 1`). `advertise: true` (or a name string) registers the server via
-mDNS/Bonjour as `_http._tcp` so LAN clients can discover it. Resolves
-`{ ip, port, url }` plus `{ wsPort, wsUrl }` when WebSocket is enabled; rejects if
-the server is already running or a port is taken.
+mDNS/Bonjour as `_http._tcp` so LAN clients can discover it. `ping: false` disables
+the built-in health endpoint (below). Resolves `{ ip, port, url }` plus
+`{ wsPort, wsUrl }` when WebSocket is enabled; rejects if the server is already
+running or a port is taken.
+
+### Health check: `GET /__boogie/ping`
+
+The native side answers this path itself — it never reaches your JS handler, so it
+works even while your app is still booting or before `onRequest` is registered:
+
+```json
+{ "ok": true, "plugin": "cordova-plugin-boogie-webserver", "version": "1.2.0", "handler": true }
+```
+
+`handler` tells the caller whether a JS request handler is registered yet — the
+difference between "server up, app not ready" and "fully ready". Clients that
+discovered the server (mDNS, QR) should check this first, then hit your app's own
+API root. The `/__boogie/*` path prefix is reserved; disable the endpoint with
+`start({ ping: false })` if you don't want the server to be fingerprintable.
 
 ### `onRequest(handler)`
 

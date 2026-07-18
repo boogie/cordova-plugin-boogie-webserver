@@ -2,6 +2,11 @@
 #import <ifaddrs.h>
 #import <arpa/inet.h>
 
+// Kept in sync with plugin.xml by tests/plugin-structure.test.js.
+static NSString* const kPluginVersion = @"1.2.0";
+// Reserved path answered natively (health check) — never reaches the JS handler.
+static NSString* const kPingPath = @"/__boogie/ping";
+
 // One in-flight HTTP request: the GCDWebServer worker thread parks on the semaphore
 // until JS answers (sendResponse) or the timeout elapses.
 @interface BoogiePendingRequest : NSObject
@@ -17,6 +22,7 @@
 - (void)pluginInitialize {
     pendingRequests = [NSMutableDictionary dictionary];
     requestTimeout = 30.0;
+    pingEnabled = YES;
     wsClients = [NSMutableDictionary dictionary];
     wsClientIds = [NSMutableDictionary dictionary];
     wsClientMeta = [NSMutableDictionary dictionary];
@@ -37,6 +43,7 @@
     if (port <= 0) port = 8080;
     double timeoutMs = [options[@"timeout"] doubleValue];
     requestTimeout = (timeoutMs > 0 ? timeoutMs : 30000) / 1000.0;
+    pingEnabled = options[@"ping"] ? [options[@"ping"] boolValue] : YES;
 
     webServer = [[GCDWebServer alloc] init];
     __weak __typeof__(self) weakSelf = self;
@@ -98,6 +105,13 @@
 
 // Runs on a GCDWebServer worker thread.
 - (GCDWebServerResponse*)handleRequest:(GCDWebServerRequest*)request {
+    if (pingEnabled && [request.URL.path isEqualToString:kPingPath]) {
+        return [GCDWebServerDataResponse responseWithJSONObject:@{ @"ok": @YES,
+                                                                   @"plugin": @"cordova-plugin-boogie-webserver",
+                                                                   @"version": kPluginVersion,
+                                                                   @"handler": @(requestCallbackId != nil) }];
+    }
+
     if (!requestCallbackId) {
         GCDWebServerDataResponse* res = [GCDWebServerDataResponse responseWithText:@"No JavaScript request handler registered"];
         res.statusCode = 503;

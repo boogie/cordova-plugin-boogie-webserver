@@ -31,12 +31,18 @@ import java.util.concurrent.TimeUnit;
 
 public class WebserverPlugin extends CordovaPlugin {
 
+    // Kept in sync with plugin.xml by tests/plugin-structure.test.js.
+    private static final String PLUGIN_VERSION = "1.2.0";
+    // Reserved path answered natively (health check) — never reaches the JS handler.
+    private static final String PING_PATH = "/__boogie/ping";
+
     // Must stay under the socket read timeout the WS server is started with (5 s),
     // or idle WebSocket connections get reaped between frames.
     private static final long WS_PING_INTERVAL_MS = 3000;
 
     private NanoHTTPD server;
     private int serverPort;
+    private volatile boolean pingEnabled = true;
     private volatile long requestTimeoutMs = 30000;
     private volatile CallbackContext requestCallback;
     private final Map<String, PendingRequest> pendingRequests = new ConcurrentHashMap<>();
@@ -103,6 +109,7 @@ public class WebserverPlugin extends CordovaPlugin {
         }
         final int port = options.optInt("port", 8080);
         requestTimeoutMs = options.optLong("timeout", 30000);
+        pingEnabled = options.optBoolean("ping", true);
 
         NanoHTTPD s = new NanoHTTPD(port) {
             @Override
@@ -169,6 +176,19 @@ public class WebserverPlugin extends CordovaPlugin {
     // Runs on a NanoHTTPD client thread: forwards the request to JS, then blocks until
     // sendResponse() releases the latch or the timeout elapses.
     private Response handleRequest(IHTTPSession session) {
+        if (pingEnabled && PING_PATH.equals(session.getUri())) {
+            try {
+                JSONObject info = new JSONObject();
+                info.put("ok", true);
+                info.put("plugin", "cordova-plugin-boogie-webserver");
+                info.put("version", PLUGIN_VERSION);
+                info.put("handler", requestCallback != null);
+                return NanoHTTPD.newFixedLengthResponse(Response.Status.OK, "application/json", info.toString());
+            } catch (JSONException e) {
+                return NanoHTTPD.newFixedLengthResponse(Response.Status.OK, "application/json", "{\"ok\":true}");
+            }
+        }
+
         CallbackContext callback = requestCallback;
         if (callback == null) {
             return NanoHTTPD.newFixedLengthResponse(Response.Status.SERVICE_UNAVAILABLE,

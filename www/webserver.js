@@ -96,19 +96,22 @@ function makeWsClient(event) {
 }
 
 var boogieWebserver = {
-  // Start the server. Accepts {port, timeout, websocket, wsPort, advertise} (or a
-  // bare port number). timeout is per request, in ms. websocket:true also starts a
-  // WebSocket server on wsPort (default port+1). advertise: true or a name string
-  // registers the server via mDNS/Bonjour (_http._tcp) so LAN clients can find it.
-  // Resolves {ip, port, url} plus {wsPort, wsUrl} when websocket is enabled. Rejects
-  // if the server is already running or a port is taken.
+  // Start the server. Accepts {port, timeout, websocket, wsPort, advertise, ping}
+  // (or a bare port number). timeout is per request, in ms. websocket:true also
+  // starts a WebSocket server on wsPort (default port+1). advertise: true or a name
+  // string registers the server via mDNS/Bonjour (_http._tcp) so LAN clients can
+  // find it. The native side answers GET /__boogie/ping itself (health check that
+  // works even before onRequest is registered); ping:false disables it. Resolves
+  // {ip, port, url} plus {wsPort, wsUrl} when websocket is enabled. Rejects if the
+  // server is already running or a port is taken.
   start: function (options) {
     if (typeof options === 'number') options = { port: options };
     options = options || {};
     var payload = {
       port: typeof options.port === 'number' ? options.port : 8080,
       timeout: typeof options.timeout === 'number' ? options.timeout : 30000,
-      websocket: !!options.websocket
+      websocket: !!options.websocket,
+      ping: options.ping !== false
     };
     if (payload.websocket) {
       payload.wsPort = typeof options.wsPort === 'number' ? options.wsPort : payload.port + 1;

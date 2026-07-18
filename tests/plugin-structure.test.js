@@ -47,6 +47,15 @@ test('the JS module clobbers the boogieWebserver global', () => {
   assert.equal(pluginXml.match(/<clobbers target="([^"]+)"/)[1], 'boogieWebserver');
 });
 
+test('native ping path and version constants stay in sync', () => {
+  const java = fs.readFileSync(path.join(root, 'src', 'android', 'WebserverPlugin.java'), 'utf8');
+  const objc = fs.readFileSync(path.join(root, 'src', 'ios', 'WebserverPlugin.m'), 'utf8');
+  assert.equal(java.match(/PING_PATH = "([^"]+)"/)[1], '/__boogie/ping');
+  assert.equal(objc.match(/kPingPath = @"([^"]+)"/)[1], '/__boogie/ping');
+  assert.equal(java.match(/PLUGIN_VERSION = "([^"]+)"/)[1], pluginVersion);
+  assert.equal(objc.match(/kPluginVersion = @"([^"]+)"/)[1], pluginVersion);
+});
+
 test('native sources define the actions the JS bridge calls', () => {
   const java = fs.readFileSync(path.join(root, 'src', 'android', 'WebserverPlugin.java'), 'utf8');
   const objc = fs.readFileSync(path.join(root, 'src', 'ios', 'WebserverPlugin.m'), 'utf8');

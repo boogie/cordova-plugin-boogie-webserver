@@ -9,6 +9,7 @@
 @interface WebserverPlugin : CDVPlugin <PSWebSocketServerDelegate> {
     GCDWebServer* webServer;
     NSInteger serverPort;
+    BOOL pingEnabled;
     NSTimeInterval requestTimeout;
     NSString* requestCallbackId;
     NSMutableDictionary<NSString*, BoogiePendingRequest*>* pendingRequests;

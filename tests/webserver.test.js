@@ -13,7 +13,7 @@ test('start() uses defaults and resolves the native result', async () => {
   assert.equal(calls.length, 1);
   assert.equal(calls[0].service, SERVICE);
   assert.equal(calls[0].action, 'start');
-  assert.deepEqual(calls[0].args, [{ port: 8080, timeout: 30000, websocket: false }]);
+  assert.deepEqual(calls[0].args, [{ port: 8080, timeout: 30000, websocket: false, ping: true }]);
 
   const nativeResult = { ip: '192.168.1.10', port: 8080, url: 'http://192.168.1.10:8080' };
   calls[0].success(nativeResult);
@@ -23,13 +23,13 @@ test('start() uses defaults and resolves the native result', async () => {
 test('start(port) accepts a bare port number', () => {
   const webserver = loadPlugin();
   webserver.start(1234);
-  assert.deepEqual(calls[0].args, [{ port: 1234, timeout: 30000, websocket: false }]);
+  assert.deepEqual(calls[0].args, [{ port: 1234, timeout: 30000, websocket: false, ping: true }]);
 });
 
 test('start({port, timeout}) passes options through', () => {
   const webserver = loadPlugin();
   webserver.start({ port: 9000, timeout: 5000 });
-  assert.deepEqual(calls[0].args, [{ port: 9000, timeout: 5000, websocket: false }]);
+  assert.deepEqual(calls[0].args, [{ port: 9000, timeout: 5000, websocket: false, ping: true }]);
 });
 
 test('start() rejects on native error', async () => {
@@ -187,13 +187,13 @@ test('sendResponse coerces header values to strings', () => {
 test('start({websocket: true}) defaults wsPort to port+1', () => {
   const webserver = loadPlugin();
   webserver.start({ port: 9000, websocket: true });
-  assert.deepEqual(calls[0].args, [{ port: 9000, timeout: 30000, websocket: true, wsPort: 9001 }]);
+  assert.deepEqual(calls[0].args, [{ port: 9000, timeout: 30000, websocket: true, ping: true, wsPort: 9001 }]);
 });
 
 test('start() passes an explicit wsPort and advertise name', () => {
   const webserver = loadPlugin();
   webserver.start({ websocket: true, wsPort: 9100, advertise: 'my-app' });
-  assert.deepEqual(calls[0].args, [{ port: 8080, timeout: 30000, websocket: true, wsPort: 9100, advertise: 'my-app' }]);
+  assert.deepEqual(calls[0].args, [{ port: 8080, timeout: 30000, websocket: true, ping: true, wsPort: 9100, advertise: 'my-app' }]);
 });
 
 test('start({advertise: true}) uses the default service name', () => {
@@ -202,6 +202,12 @@ test('start({advertise: true}) uses the default service name', () => {
   assert.equal(calls[0].args[0].advertise, 'boogie-webserver');
   assert.equal(calls[0].args[0].websocket, false);
   assert.equal('wsPort' in calls[0].args[0], false);
+});
+
+test('start({ping: false}) disables the native health endpoint', () => {
+  const webserver = loadPlugin();
+  webserver.start({ ping: false });
+  assert.equal(calls[0].args[0].ping, false);
 });
 
 test('onWebSocket dispatches open/message/close with one client object', () => {
