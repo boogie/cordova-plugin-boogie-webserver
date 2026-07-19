@@ -3,7 +3,7 @@
 #import <arpa/inet.h>
 
 // Kept in sync with plugin.xml by tests/plugin-structure.test.js.
-static NSString* const kPluginVersion = @"1.2.0";
+static NSString* const kPluginVersion = @"1.3.0";
 // Reserved path answered natively (health check) — never reaches the JS handler.
 static NSString* const kPingPath = @"/__boogie/ping";
 
@@ -44,6 +44,18 @@ static NSString* const kPingPath = @"/__boogie/ping";
     double timeoutMs = [options[@"timeout"] doubleValue];
     requestTimeout = (timeoutMs > 0 ? timeoutMs : 30000) / 1000.0;
     pingEnabled = options[@"ping"] ? [options[@"ping"] boolValue] : YES;
+
+    staticRootPath = nil;
+    NSDictionary* staticOpts = [options[@"static"] isKindOfClass:[NSDictionary class]] ? options[@"static"] : nil;
+    if ([staticOpts[@"root"] isKindOfClass:[NSString class]] && [staticOpts[@"root"] length] > 0) {
+        NSString* root = staticOpts[@"root"];
+        if ([root hasPrefix:@"file://"]) root = [NSURL URLWithString:root].path ?: root;
+        if (![root hasPrefix:@"/"]) root = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:root];
+        staticRootPath = root;
+        staticIndexFile = [staticOpts[@"index"] isKindOfClass:[NSString class]] ? staticOpts[@"index"] : @"index.html";
+        staticFallbackFile = [staticOpts[@"fallback"] isKindOfClass:[NSString class]] ? staticOpts[@"fallback"] : nil;
+        staticExcludePrefixes = [staticOpts[@"exclude"] isKindOfClass:[NSArray class]] ? staticOpts[@"exclude"] : @[@"/api"];
+    }
 
     webServer = [[GCDWebServer alloc] init];
     __weak __typeof__(self) weakSelf = self;
@@ -111,6 +123,9 @@ static NSString* const kPingPath = @"/__boogie/ping";
                                                                    @"version": kPluginVersion,
                                                                    @"handler": @(requestCallbackId != nil) }];
     }
+
+    GCDWebServerResponse* staticResponse = [self tryServeStatic:request];
+    if (staticResponse) return staticResponse;
 
     if (!requestCallbackId) {
         GCDWebServerDataResponse* res = [GCDWebServerDataResponse responseWithText:@"No JavaScript request handler registered"];
@@ -191,6 +206,47 @@ static NSString* const kPingPath = @"/__boogie/ping";
     return res;
 }
 
+// Serves an existing file from the static root for GET requests; returns nil to
+// fall through to the JS handler (never crosses the bridge, so binary is safe).
+- (GCDWebServerResponse*)tryServeStatic:(GCDWebServerRequest*)request {
+    if (!staticRootPath) return nil;
+    if (![request.method isEqualToString:@"GET"]) return nil;
+    NSString* path = request.URL.path ?: @"/";
+    if ([path rangeOfString:@".."].location != NSNotFound) return nil;
+    NSString* rel = [path hasPrefix:@"/"] ? [path substringFromIndex:1] : path;
+    if (rel.length == 0 || [path hasSuffix:@"/"]) {
+        rel = [rel stringByAppendingString:staticIndexFile];
+    }
+    GCDWebServerResponse* response = [self staticFileResponse:rel];
+    if (response) return response;
+    if (![rel hasSuffix:staticIndexFile]) {
+        response = [self staticFileResponse:[NSString stringWithFormat:@"%@/%@", rel, staticIndexFile]];
+        if (response) return response;
+    }
+    // SPA fallback: extension-less GET paths outside the excluded prefixes.
+    if (staticFallbackFile && ![self isExcludedPath:path] &&
+        [path.lastPathComponent rangeOfString:@"."].location == NSNotFound) {
+        return [self staticFileResponse:staticFallbackFile];
+    }
+    return nil;
+}
+
+- (GCDWebServerResponse*)staticFileResponse:(NSString*)rel {
+    NSString* full = [staticRootPath stringByAppendingPathComponent:rel];
+    BOOL isDirectory = NO;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:full isDirectory:&isDirectory] || isDirectory) {
+        return nil;
+    }
+    return [GCDWebServerFileResponse responseWithFile:full];
+}
+
+- (BOOL)isExcludedPath:(NSString*)path {
+    for (NSString* prefix in staticExcludePrefixes) {
+        if (prefix.length > 0 && [path hasPrefix:prefix]) return YES;
+    }
+    return NO;
+}
+
 - (void)stop:(CDVInvokedUrlCommand*)command {
     [self stopServerInternal];
     CDVPluginResult* res = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsString:@"Server stopped"];
@@ -221,6 +277,7 @@ static NSString* const kPingPath = @"/__boogie/ping";
         if (webServer.isRunning) [webServer stop];
         webServer = nil;
     }
+    staticRootPath = nil;
 }
 
 - (void)onRequest:(CDVInvokedUrlCommand*)command {

@@ -17,7 +17,10 @@ import fi.iki.elonen.NanoHTTPD.IHTTPSession;
 import fi.iki.elonen.NanoHTTPD.Response;
 import fi.iki.elonen.NanoWSD;
 
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -32,7 +35,7 @@ import java.util.concurrent.TimeUnit;
 public class WebserverPlugin extends CordovaPlugin {
 
     // Kept in sync with plugin.xml by tests/plugin-structure.test.js.
-    private static final String PLUGIN_VERSION = "1.2.0";
+    private static final String PLUGIN_VERSION = "1.3.0";
     // Reserved path answered natively (health check) — never reaches the JS handler.
     private static final String PING_PATH = "/__boogie/ping";
 
@@ -40,9 +43,40 @@ public class WebserverPlugin extends CordovaPlugin {
     // or idle WebSocket connections get reaped between frames.
     private static final long WS_PING_INTERVAL_MS = 3000;
 
+    private static final Map<String, String> MIME_TYPES = new HashMap<>();
+    static {
+        MIME_TYPES.put("html", "text/html; charset=utf-8");
+        MIME_TYPES.put("htm", "text/html; charset=utf-8");
+        MIME_TYPES.put("js", "application/javascript");
+        MIME_TYPES.put("mjs", "application/javascript");
+        MIME_TYPES.put("css", "text/css");
+        MIME_TYPES.put("json", "application/json");
+        MIME_TYPES.put("map", "application/json");
+        MIME_TYPES.put("xml", "application/xml");
+        MIME_TYPES.put("txt", "text/plain; charset=utf-8");
+        MIME_TYPES.put("png", "image/png");
+        MIME_TYPES.put("jpg", "image/jpeg");
+        MIME_TYPES.put("jpeg", "image/jpeg");
+        MIME_TYPES.put("gif", "image/gif");
+        MIME_TYPES.put("svg", "image/svg+xml");
+        MIME_TYPES.put("webp", "image/webp");
+        MIME_TYPES.put("ico", "image/x-icon");
+        MIME_TYPES.put("woff", "font/woff");
+        MIME_TYPES.put("woff2", "font/woff2");
+        MIME_TYPES.put("ttf", "font/ttf");
+        MIME_TYPES.put("otf", "font/otf");
+        MIME_TYPES.put("mp3", "audio/mpeg");
+        MIME_TYPES.put("mp4", "video/mp4");
+        MIME_TYPES.put("webm", "video/webm");
+        MIME_TYPES.put("wasm", "application/wasm");
+        MIME_TYPES.put("pdf", "application/pdf");
+        MIME_TYPES.put("webmanifest", "application/manifest+json");
+    }
+
     private NanoHTTPD server;
     private int serverPort;
     private volatile boolean pingEnabled = true;
+    private volatile StaticConfig staticConfig;
     private volatile long requestTimeoutMs = 30000;
     private volatile CallbackContext requestCallback;
     private final Map<String, PendingRequest> pendingRequests = new ConcurrentHashMap<>();
@@ -110,6 +144,8 @@ public class WebserverPlugin extends CordovaPlugin {
         final int port = options.optInt("port", 8080);
         requestTimeoutMs = options.optLong("timeout", 30000);
         pingEnabled = options.optBoolean("ping", true);
+        JSONObject staticOpts = options.optJSONObject("static");
+        staticConfig = staticOpts != null ? StaticConfig.parse(staticOpts) : null;
 
         NanoHTTPD s = new NanoHTTPD(port) {
             @Override
@@ -189,6 +225,14 @@ public class WebserverPlugin extends CordovaPlugin {
             }
         }
 
+        StaticConfig config = staticConfig;
+        if (config != null) {
+            Response staticResponse = tryServeStatic(config, session);
+            if (staticResponse != null) {
+                return staticResponse;
+            }
+        }
+
         CallbackContext callback = requestCallback;
         if (callback == null) {
             return NanoHTTPD.newFixedLengthResponse(Response.Status.SERVICE_UNAVAILABLE,
@@ -247,7 +291,77 @@ public class WebserverPlugin extends CordovaPlugin {
         return response;
     }
 
+    // Serves an existing file from the static root for GET requests; returns null to
+    // fall through to the JS handler (never crosses the bridge, so binary is safe).
+    private Response tryServeStatic(StaticConfig config, IHTTPSession session) {
+        if (session.getMethod() != NanoHTTPD.Method.GET) {
+            return null;
+        }
+        String path = session.getUri();
+        if (path.contains("..")) {
+            return null;
+        }
+        String rel = path.startsWith("/") ? path.substring(1) : path;
+        if (rel.isEmpty() || path.endsWith("/")) {
+            rel = rel + config.index;
+        }
+        Response response = serveStaticFile(config, rel);
+        if (response != null) {
+            return response;
+        }
+        if (!rel.endsWith(config.index)) {
+            response = serveStaticFile(config, rel + "/" + config.index);
+            if (response != null) {
+                return response;
+            }
+        }
+        // SPA fallback: extension-less GET paths outside the excluded prefixes.
+        if (config.fallback != null && !config.isExcluded(path)) {
+            int lastSlash = path.lastIndexOf('/');
+            if (path.indexOf('.', lastSlash + 1) == -1) {
+                return serveStaticFile(config, config.fallback);
+            }
+        }
+        return null;
+    }
+
+    private Response serveStaticFile(StaticConfig config, String rel) {
+        String mime = mimeFor(rel);
+        if (config.assetBase != null) {
+            try {
+                InputStream in = cordova.getActivity().getAssets().open(config.assetBase + rel);
+                return NanoHTTPD.newChunkedResponse(Response.Status.OK, mime, in);
+            } catch (IOException e) {
+                return null;
+            }
+        }
+        File file = new File(config.fsBase, rel);
+        try {
+            if (!file.getCanonicalPath().startsWith(config.fsBase.getCanonicalPath())) {
+                return null;
+            }
+        } catch (IOException e) {
+            return null;
+        }
+        if (!file.isFile()) {
+            return null;
+        }
+        try {
+            return NanoHTTPD.newFixedLengthResponse(Response.Status.OK, mime,
+                    new FileInputStream(file), file.length());
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static String mimeFor(String name) {
+        int dot = name.lastIndexOf('.');
+        String mime = dot == -1 ? null : MIME_TYPES.get(name.substring(dot + 1).toLowerCase());
+        return mime != null ? mime : "application/octet-stream";
+    }
+
     private void stopServerInternal() {
+        staticConfig = null;
         unregisterNsd();
         if (wsServer != null) {
             wsServer.stop();
@@ -557,6 +671,59 @@ public class WebserverPlugin extends CordovaPlugin {
         } catch (Exception ignored) {
         }
         return "127.0.0.1";
+    }
+
+    // Parsed static-serving config: either an APK asset base ('www/remote-ui/') or an
+    // absolute filesystem base.
+    private static class StaticConfig {
+        final String assetBase;
+        final File fsBase;
+        final String index;
+        final String fallback;
+        final String[] exclude;
+
+        private StaticConfig(String assetBase, File fsBase, String index, String fallback, String[] exclude) {
+            this.assetBase = assetBase;
+            this.fsBase = fsBase;
+            this.index = index;
+            this.fallback = fallback;
+            this.exclude = exclude;
+        }
+
+        boolean isExcluded(String path) {
+            for (String prefix : exclude) {
+                if (!prefix.isEmpty() && path.startsWith(prefix)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        static StaticConfig parse(JSONObject opts) {
+            String root = opts.optString("root", "");
+            if (root.isEmpty()) {
+                return null;
+            }
+            String index = opts.optString("index", "index.html");
+            String fallback = opts.isNull("fallback") ? null : opts.optString("fallback", null);
+            String[] exclude;
+            JSONArray excludeArr = opts.optJSONArray("exclude");
+            if (excludeArr != null) {
+                exclude = new String[excludeArr.length()];
+                for (int i = 0; i < excludeArr.length(); i++) {
+                    exclude[i] = excludeArr.optString(i, "");
+                }
+            } else {
+                exclude = new String[] { "/api" };
+            }
+            if (root.startsWith("file://")) {
+                root = root.substring("file://".length());
+            }
+            if (root.startsWith("/")) {
+                return new StaticConfig(null, new File(root), index, fallback, exclude);
+            }
+            return new StaticConfig(root.endsWith("/") ? root : root + "/", null, index, fallback, exclude);
+        }
     }
 
     private static class PendingRequest {

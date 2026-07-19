@@ -82,8 +82,8 @@ await boogieWebserver.stop();
 
 ### `start(options)`
 
-`options` is `{ port, timeout, websocket, wsPort, advertise, ping }` (or a bare port
-number). `port` defaults to `8080`; `timeout` is the per-request answer deadline in
+`options` is `{ port, timeout, websocket, wsPort, advertise, ping, static }` (or a
+bare port number). `port` defaults to `8080`; `timeout` is the per-request answer deadline in
 milliseconds, default `30000` — a request your handler never answers gets a `504`
 after that. `websocket: true` also starts a WebSocket server on `wsPort` (default
 `port + 1`). `advertise: true` (or a name string) registers the server via
@@ -98,7 +98,7 @@ The native side answers this path itself — it never reaches your JS handler, s
 works even while your app is still booting or before `onRequest` is registered:
 
 ```json
-{ "ok": true, "plugin": "cordova-plugin-boogie-webserver", "version": "1.2.0", "handler": true }
+{ "ok": true, "plugin": "cordova-plugin-boogie-webserver", "version": "1.3.0", "handler": true }
 ```
 
 `handler` tells the caller whether a JS request handler is registered yet — the
@@ -149,6 +149,42 @@ don't hang. `isRunning()` resolves a boolean.
 
 Low-level escape hatch behind `respond()`; useful if you route `requestId`s through
 your own queue.
+
+## Serving a static site
+
+`static` serves a directory **natively** — files never cross the JS bridge, so
+binary assets (images, fonts, icons) are safe and fast, and the WebView isn't woken
+for every stylesheet. Ship a control-panel website inside your app and any browser on
+the LAN can open it:
+
+```js
+await boogieWebserver.start({
+  port: 8080,
+  websocket: true,
+  static: {
+    root: 'www/remote-ui',    // app-bundle-relative (Cordova copies www/ into the app)
+    index: 'index.html',      // default
+    fallback: 'index.html',   // optional: SPA-style fallback for client-side routing
+    exclude: ['/api']         // prefixes the fallback must never swallow (default)
+  }
+});
+```
+
+- `root` is resolved inside the app bundle (APK assets on Android, `resourcePath` on
+  iOS) — put your site in the Cordova project's `www/` so it ships with the app. An
+  absolute or `file://` path also works (e.g. a downloaded, updatable UI in the data
+  directory).
+- Per-request precedence: `/__boogie/ping` → **existing static file** (GET only) →
+  your JS `onRequest` handler. API routes keep working untouched — there is never a
+  file at `/api/v1/...`.
+- `fallback` serves the given file for extension-less GET paths that matched no file
+  (client-side routing like `/settings`), except under the `exclude` prefixes, which
+  always reach your JS handler.
+- Directory URLs get `index` (`/` → `/index.html`, `/docs` → `/docs/index.html`);
+  a missing asset *with* an extension falls through to your handler's 404.
+- The site is same-origin with your API, so the router's CORS mode isn't needed for
+  it; keep every asset local (no CDN links) and the whole thing works with no
+  internet.
 
 ## Router
 
@@ -283,7 +319,11 @@ untrusted LANs, and a complete worked example (a notes app).
 - **WebSocket server** (NanoWSD on Android, PocketSocket on iOS) with
   send/broadcast/close/client-listing and keepalive pings.
 - **Express-style router** with path params, wildcards, query/body parsing, and CORS.
+- **Native static file serving** (`static` option) — binary-safe, bridge-free, with
+  index files and SPA fallback.
 - **mDNS/Bonjour advertising** (`advertise` option) for LAN discovery.
+- **Native health endpoint** (`GET /__boogie/ping`) that works before the app's JS
+  is ready.
 - Tests (`npm test`, plain `node:test`, no dependencies) and GitHub Actions CI.
 
 ## Tests

@@ -2,6 +2,7 @@
 #import "GCDWebServer.h"
 #import "GCDWebServerDataRequest.h"
 #import "GCDWebServerDataResponse.h"
+#import "GCDWebServerFileResponse.h"
 #import "PSWebSocketServer.h"
 
 @class BoogiePendingRequest;
@@ -10,6 +11,10 @@
     GCDWebServer* webServer;
     NSInteger serverPort;
     BOOL pingEnabled;
+    NSString* staticRootPath;
+    NSString* staticIndexFile;
+    NSString* staticFallbackFile;
+    NSArray<NSString*>* staticExcludePrefixes;
     NSTimeInterval requestTimeout;
     NSString* requestCallbackId;
     NSMutableDictionary<NSString*, BoogiePendingRequest*>* pendingRequests;

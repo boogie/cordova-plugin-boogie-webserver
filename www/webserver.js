@@ -96,12 +96,18 @@ function makeWsClient(event) {
 }
 
 var boogieWebserver = {
-  // Start the server. Accepts {port, timeout, websocket, wsPort, advertise, ping}
-  // (or a bare port number). timeout is per request, in ms. websocket:true also
-  // starts a WebSocket server on wsPort (default port+1). advertise: true or a name
-  // string registers the server via mDNS/Bonjour (_http._tcp) so LAN clients can
-  // find it. The native side answers GET /__boogie/ping itself (health check that
-  // works even before onRequest is registered); ping:false disables it. Resolves
+  // Start the server. Accepts {port, timeout, websocket, wsPort, advertise, ping,
+  // static} (or a bare port number). timeout is per request, in ms. websocket:true
+  // also starts a WebSocket server on wsPort (default port+1). advertise: true or a
+  // name string registers the server via mDNS/Bonjour (_http._tcp) so LAN clients
+  // can find it. The native side answers GET /__boogie/ping itself (health check
+  // that works even before onRequest is registered); ping:false disables it.
+  // static: {root, index, fallback, exclude} serves a directory natively (binary-
+  // safe, never touches the JS bridge): root is an app-bundle-relative path (e.g.
+  // 'www/remote-ui') or an absolute/file:// path; index defaults to 'index.html';
+  // fallback (e.g. 'index.html') enables SPA-style fallback for extension-less GET
+  // paths outside the exclude prefixes (default ['/api']). Precedence per request:
+  // ping -> existing static file (GET) -> the JS onRequest handler. Resolves
   // {ip, port, url} plus {wsPort, wsUrl} when websocket is enabled. Rejects if the
   // server is already running or a port is taken.
   start: function (options) {
@@ -118,6 +124,14 @@ var boogieWebserver = {
     }
     if (options.advertise) {
       payload.advertise = options.advertise === true ? 'boogie-webserver' : String(options.advertise);
+    }
+    if (options.static && typeof options.static.root === 'string') {
+      payload.static = {
+        root: options.static.root,
+        index: typeof options.static.index === 'string' ? options.static.index : 'index.html',
+        fallback: typeof options.static.fallback === 'string' ? options.static.fallback : null,
+        exclude: Array.isArray(options.static.exclude) ? options.static.exclude.map(String) : ['/api']
+      };
     }
     return callNative('start', [payload]);
   },

@@ -210,6 +210,40 @@ test('start({ping: false}) disables the native health endpoint', () => {
   assert.equal(calls[0].args[0].ping, false);
 });
 
+test('start() omits static config when not requested', () => {
+  const webserver = loadPlugin();
+  webserver.start();
+  assert.equal('static' in calls[0].args[0], false);
+});
+
+test('start({static}) fills index/fallback/exclude defaults', () => {
+  const webserver = loadPlugin();
+  webserver.start({ static: { root: 'www/remote-ui' } });
+  assert.deepEqual(calls[0].args[0].static, {
+    root: 'www/remote-ui',
+    index: 'index.html',
+    fallback: null,
+    exclude: ['/api']
+  });
+});
+
+test('start({static}) passes custom static options through', () => {
+  const webserver = loadPlugin();
+  webserver.start({ static: { root: 'www/site', index: 'main.html', fallback: 'main.html', exclude: ['/api', '/rpc'] } });
+  assert.deepEqual(calls[0].args[0].static, {
+    root: 'www/site',
+    index: 'main.html',
+    fallback: 'main.html',
+    exclude: ['/api', '/rpc']
+  });
+});
+
+test('start({static}) without a root string is ignored', () => {
+  const webserver = loadPlugin();
+  webserver.start({ static: { index: 'main.html' } });
+  assert.equal('static' in calls[0].args[0], false);
+});
+
 test('onWebSocket dispatches open/message/close with one client object', () => {
   const webserver = loadPlugin();
   const events = [];
