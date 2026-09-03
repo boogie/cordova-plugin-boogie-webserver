@@ -342,3 +342,111 @@ test('Router is exported on the plugin object', () => {
   router.get('/x', () => ({ status: 200, body: 'x' }));
   assert.equal(router.dispatch({ method: 'GET', path: '/x', query: '', headers: {}, body: '' }).body, 'x');
 });
+
+// ---- Bridge contract v1: describe() + raw exec() + identity constants ----
+
+test('ID, VERSION and SERVICE are exposed and read-only', () => {
+  const webserver = loadPlugin();
+  assert.equal(webserver.ID, 'cordova-plugin-boogie-webserver');
+  assert.match(webserver.VERSION, /^\d+\.\d+\.\d+$/);
+  assert.equal(webserver.SERVICE, SERVICE);
+  assert.throws(() => { webserver.VERSION = '0.0.0'; }, TypeError);
+  assert.throws(() => { webserver.SERVICE = 'Other'; }, TypeError);
+  assert.equal(webserver.SERVICE, SERVICE);
+});
+
+test('describe() calls the native describe with no args and resolves the envelope', async () => {
+  const webserver = loadPlugin();
+  const promise = webserver.describe();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].service, SERVICE);
+  assert.equal(calls[0].action, 'describe');
+  assert.deepEqual(calls[0].args, []);
+
+  const envelope = {
+    id: 'cordova-plugin-boogie-webserver',
+    version: webserver.VERSION,
+    platform: 'android',
+    api: 1,
+    actions: ['describe', 'isRunning', 'start', 'stop'],
+    features: { websocket: true, bonjour: true, static: true, ping: true }
+  };
+  calls[0].success(envelope);
+  const result = await promise;
+  assert.deepEqual(result, envelope);
+  assert.deepEqual(Object.keys(result).sort(), ['actions', 'api', 'features', 'id', 'platform', 'version']);
+  assert.ok(result.actions.includes('describe'));
+});
+
+test('exec() passes action and args straight through and resolves the first result', async () => {
+  const webserver = loadPlugin();
+  const args = ['c1', { raw: true }, 7];
+  const promise = webserver.exec('someFutureAction', args);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].service, SERVICE);
+  assert.equal(calls[0].action, 'someFutureAction');
+  assert.equal(calls[0].args, args, 'args are handed over untouched, same array');
+  calls[0].success({ ok: 1 });
+  assert.deepEqual(await promise, { ok: 1 });
+});
+
+test('exec() defaults args to an empty array', () => {
+  const webserver = loadPlugin();
+  webserver.exec('isRunning');
+  assert.deepEqual(calls[0].args, []);
+});
+
+test('exec() rejects with an Error carrying the native string on .native', async () => {
+  const webserver = loadPlugin();
+  const promise = webserver.exec('start', [{ port: 80 }]);
+  calls[0].error('Failed to start server on port 80: EACCES');
+  await assert.rejects(promise, (error) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, 'Failed to start server on port 80: EACCES');
+    assert.equal(error.native, 'Failed to start server on port 80: EACCES');
+    return true;
+  });
+});
+
+test('exec() uses .message of an object error and keeps the raw payload', async () => {
+  const webserver = loadPlugin();
+  const promise = webserver.exec('wsSend', ['nope', 'x']);
+  const payload = { code: 4, message: 'Unknown WebSocket clientId: nope' };
+  calls[0].error(payload);
+  await assert.rejects(promise, (error) => {
+    assert.equal(error.message, 'Unknown WebSocket clientId: nope');
+    assert.equal(error.native, payload);
+    return true;
+  });
+});
+
+test('exec() falls back to the JSON of an error object without .message', async () => {
+  const webserver = loadPlugin();
+  const promise = webserver.exec('wsClose', ['c1']);
+  calls[0].error({ code: 9 });
+  await assert.rejects(promise, (error) => {
+    assert.equal(error.message, '{"code":9}');
+    assert.deepEqual(error.native, { code: 9 });
+    return true;
+  });
+});
+
+test('exec() streams every success to onProgress and resolves with the first', async () => {
+  const webserver = loadPlugin();
+  const seen = [];
+  const promise = webserver.exec('onWebSocketEvent', [], (event) => seen.push(event));
+  calls[0].success({ type: 'open', clientId: 'c1' });
+  calls[0].success({ type: 'message', clientId: 'c1', data: 'hi' });
+  calls[0].success({ type: 'close', clientId: 'c1' });
+  assert.deepEqual(await promise, { type: 'open', clientId: 'c1' });
+  assert.equal(seen.length, 3);
+  assert.deepEqual(seen.map((e) => e.type), ['open', 'message', 'close']);
+});
+
+test('exec() without onProgress still resolves with the first of several results', async () => {
+  const webserver = loadPlugin();
+  const promise = webserver.exec('onRequest');
+  calls[0].success('first');
+  calls[0].success('second');
+  assert.equal(await promise, 'first');
+});

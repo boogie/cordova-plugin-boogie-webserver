@@ -21,6 +21,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -35,7 +36,16 @@ import java.util.concurrent.TimeUnit;
 public class WebserverPlugin extends CordovaPlugin {
 
     // Kept in sync with plugin.xml by tests/plugin-structure.test.js.
-    private static final String PLUGIN_VERSION = "1.3.0";
+    private static final String PLUGIN_ID = "cordova-plugin-boogie-webserver";
+    private static final String PLUGIN_VERSION = "1.4.0";
+    // Bridge contract version answered by "describe".
+    private static final int BRIDGE_API = 1;
+    // Every action execute() dispatches, sorted — plugin-structure.test.js checks it
+    // against the switch below.
+    private static final String[] ACTIONS = {
+        "describe", "isRunning", "onRequest", "onWebSocketEvent", "sendResponse", "start",
+        "stop", "wsBroadcast", "wsClients", "wsClose", "wsSend"
+    };
     // Reserved path answered natively (health check) — never reaches the JS handler.
     private static final String PING_PATH = "/__boogie/ping";
 
@@ -131,9 +141,35 @@ public class WebserverPlugin extends CordovaPlugin {
             case "wsClients":
                 listWsClients(callbackContext);
                 return true;
+            case "describe":
+                describe(callbackContext);
+                return true;
             default:
                 return false;
         }
+    }
+
+    // Bridge contract v1: cheap, side-effect free self-description — what this native
+    // half is and can do, for app code newer than the frozen JS bridge. Reads only
+    // compile-time constants; never touches the server. Never fails.
+    private void describe(CallbackContext callback) {
+        JSONObject envelope = new JSONObject();
+        try {
+            JSONObject features = new JSONObject();
+            features.put("websocket", true);
+            features.put("bonjour", true);
+            features.put("static", true);
+            features.put("ping", true);
+            envelope.put("id", PLUGIN_ID);
+            envelope.put("version", PLUGIN_VERSION);
+            envelope.put("platform", "android");
+            envelope.put("api", BRIDGE_API);
+            envelope.put("actions", new JSONArray(Arrays.asList(ACTIONS)));
+            envelope.put("features", features);
+        } catch (JSONException ignored) {
+            // Only null keys or NaN values throw; there are none.
+        }
+        callback.success(envelope);
     }
 
     private void startServer(JSONObject options, CallbackContext callback) {
@@ -216,7 +252,7 @@ public class WebserverPlugin extends CordovaPlugin {
             try {
                 JSONObject info = new JSONObject();
                 info.put("ok", true);
-                info.put("plugin", "cordova-plugin-boogie-webserver");
+                info.put("plugin", PLUGIN_ID);
                 info.put("version", PLUGIN_VERSION);
                 info.put("handler", requestCallback != null);
                 return NanoHTTPD.newFixedLengthResponse(Response.Status.OK, "application/json", info.toString());

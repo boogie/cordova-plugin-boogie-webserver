@@ -98,7 +98,7 @@ The native side answers this path itself — it never reaches your JS handler, s
 works even while your app is still booting or before `onRequest` is registered:
 
 ```json
-{ "ok": true, "plugin": "cordova-plugin-boogie-webserver", "version": "1.3.0", "handler": true }
+{ "ok": true, "plugin": "cordova-plugin-boogie-webserver", "version": "1.4.0", "handler": true }
 ```
 
 `handler` tells the caller whether a JS request handler is registered yet — the
@@ -149,6 +149,55 @@ don't hang. `isRunning()` resolves a boolean.
 
 Low-level escape hatch behind `respond()`; useful if you route `requestId`s through
 your own queue.
+
+### Describe and raw exec
+
+A Cordova plugin's JS bridge ships frozen together with its native half — an app's
+over-the-air JS update never replaces `plugins/`. App code newer than the bridge
+therefore gets two uniform escape hatches (the same on every `boogie*` plugin):
+
+- **`describe()`** — resolves what the native half is and can do. Cheap and
+  side-effect free (compile-time constants only, no server access, never rejects):
+
+  ```json
+  {
+    "id": "cordova-plugin-boogie-webserver",
+    "version": "1.4.0",
+    "platform": "android",
+    "api": 1,
+    "actions": ["describe", "isRunning", "onRequest", "onWebSocketEvent", "sendResponse",
+                "start", "stop", "wsBroadcast", "wsClients", "wsClose", "wsSend"],
+    "features": { "websocket": true, "bonjour": true, "static": true, "ping": true }
+  }
+  ```
+
+  `actions` is every action the native half dispatches (sorted); `features` are
+  compile-time facts about this build. Anything that needs a running server
+  (`isRunning()`, the ping endpoint) stays in the richer calls.
+
+- **`exec(action, args, onProgress)`** — raw `cordova.exec` against the native
+  service, for reaching an action this bridge does not expose. `args` cross as given
+  (no normalisation, no request/client bookkeeping). With an `onProgress` function,
+  every native success callback is passed to it (keep-callback streams) and the
+  Promise resolves with the **first** result. Rejects with an `Error` whose message
+  is the native error string (or its `.message`, or its JSON) and whose `.native` is
+  the raw payload.
+
+  ```js
+  const info = await boogieWebserver.describe();
+  if (info.actions.includes('someNewAction')) {
+    const result = await boogieWebserver.exec('someNewAction', ['arg']);
+  }
+  ```
+
+  **Warning:** `exec()` bypasses the bridge entirely — `respond()` wrappers, response
+  normalization and the WebSocket client cache are not involved, so a request or
+  client reached this way is yours to manage. Prefer the documented methods whenever
+  they exist.
+
+- **`ID`**, **`VERSION`**, **`SERVICE`** — read-only constants: the plugin id, this
+  bridge's version (equals `plugin.xml`), and the native service name `exec()` talks
+  to.
 
 ## Serving a static site
 
@@ -324,6 +373,9 @@ untrusted LANs, and a complete worked example (a notes app).
 - **mDNS/Bonjour advertising** (`advertise` option) for LAN discovery.
 - **Native health endpoint** (`GET /__boogie/ping`) that works before the app's JS
   is ready.
+- **Bridge contract** — `describe()` reports what the native half is and can do,
+  `exec()` reaches native actions the bridge doesn't wrap; `ID`/`VERSION`/`SERVICE`
+  constants.
 - Tests (`npm test`, plain `node:test`, no dependencies) and GitHub Actions CI.
 
 ## Tests

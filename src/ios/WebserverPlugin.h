@@ -38,5 +38,6 @@
 - (void)wsBroadcast:(CDVInvokedUrlCommand*)command;
 - (void)wsClose:(CDVInvokedUrlCommand*)command;
 - (void)wsClients:(CDVInvokedUrlCommand*)command;
+- (void)describe:(CDVInvokedUrlCommand*)command;
 
 @end

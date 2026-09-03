@@ -1,6 +1,6 @@
 {
   "name": "cordova-plugin-boogie-webserver",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Local HTTP + WebSocket server for Cordova apps (Android + iOS) — incoming requests are handled in JavaScript, with an Express-style router and mDNS/Bonjour advertising. Promise-based fork of benkesmith-local-webserver. JS global: boogieWebserver.",
   "cordova": {
     "id": "cordova-plugin-boogie-webserver",

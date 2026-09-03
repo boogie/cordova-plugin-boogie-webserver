@@ -3,7 +3,10 @@
 #import <arpa/inet.h>
 
 // Kept in sync with plugin.xml by tests/plugin-structure.test.js.
-static NSString* const kPluginVersion = @"1.3.0";
+static NSString* const kPluginId = @"cordova-plugin-boogie-webserver";
+static NSString* const kPluginVersion = @"1.4.0";
+// Bridge contract version answered by describe:.
+static NSInteger const kBridgeApi = 1;
 // Reserved path answered natively (health check) — never reaches the JS handler.
 static NSString* const kPingPath = @"/__boogie/ping";
 
@@ -119,7 +122,7 @@ static NSString* const kPingPath = @"/__boogie/ping";
 - (GCDWebServerResponse*)handleRequest:(GCDWebServerRequest*)request {
     if (pingEnabled && [request.URL.path isEqualToString:kPingPath]) {
         return [GCDWebServerDataResponse responseWithJSONObject:@{ @"ok": @YES,
-                                                                   @"plugin": @"cordova-plugin-boogie-webserver",
+                                                                   @"plugin": kPluginId,
                                                                    @"version": kPluginVersion,
                                                                    @"handler": @(requestCallbackId != nil) }];
     }
@@ -383,6 +386,27 @@ static NSString* const kPingPath = @"/__boogie/ping";
         }
     }
     CDVPluginResult* res = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsArray:list];
+    [self.commandDelegate sendPluginResult:res callbackId:command.callbackId];
+}
+
+// Bridge contract v1: cheap, side-effect free self-description — what this native
+// half is and can do, for app code newer than the frozen JS bridge. Reads only
+// compile-time constants; never touches the server. Never fails.
+- (void)describe:(CDVInvokedUrlCommand*)command {
+    // Every action this class dispatches, sorted — plugin-structure.test.js checks it
+    // against the method list.
+    NSArray* actions = @[@"describe", @"isRunning", @"onRequest", @"onWebSocketEvent", @"sendResponse", @"start",
+                         @"stop", @"wsBroadcast", @"wsClients", @"wsClose", @"wsSend"];
+    NSDictionary* envelope = @{ @"id": kPluginId,
+                                @"version": kPluginVersion,
+                                @"platform": @"ios",
+                                @"api": @(kBridgeApi),
+                                @"actions": actions,
+                                @"features": @{ @"websocket": @YES,
+                                                @"bonjour": @YES,
+                                                @"static": @YES,
+                                                @"ping": @YES } };
+    CDVPluginResult* res = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:envelope];
     [self.commandDelegate sendPluginResult:res callbackId:command.callbackId];
 }
 

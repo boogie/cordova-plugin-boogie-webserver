@@ -9,11 +9,24 @@
 var exec = require('cordova/exec');
 var Router = require('./router');
 var SERVICE = 'WebserverPlugin';
+var PLUGIN_ID = 'cordova-plugin-boogie-webserver';
+// Kept in sync with plugin.xml by tests/plugin-structure.test.js.
+var VERSION = '1.4.0';
 
 function callNative(action, args) {
   return new Promise(function (resolve, reject) {
     exec(resolve, reject, SERVICE, action, args);
   });
+}
+
+// The native error payload as an Error message: the string itself, its .message, or
+// its JSON.
+function nativeErrorMessage(err) {
+  if (typeof err === 'string') return err;
+  if (err && typeof err.message === 'string') return err.message;
+  var json;
+  try { json = JSON.stringify(err); } catch (e) { /* circular: fall through */ }
+  return json === undefined ? String(err) : json;
 }
 
 // Normalize a response before it crosses the bridge: default status 200, header values
@@ -206,7 +219,46 @@ var boogieWebserver = {
     return callNative('wsClients', []);
   },
 
+  // Bridge contract v1. Resolves what the native half is and can do:
+  // {id, version, platform, api, actions, features} — cheap, side-effect free, never
+  // rejects. features is {websocket, bonjour, static, ping} (compile-time facts).
+  describe: function () {
+    return callNative('describe', []);
+  },
+
+  // Escape hatch: raw cordova.exec against this plugin's native service, for app
+  // code that needs a native action this (frozen) bridge does not expose. Bypasses
+  // the bridge entirely — no argument normalisation, no request/client bookkeeping;
+  // args cross as given. If onProgress is a function, every native success callback
+  // is passed to it (keepCallback streams) and the Promise resolves with the FIRST
+  // result. Rejects with an Error whose message is the native error string (or its
+  // .message, or its JSON) and whose .native is the raw payload.
+  exec: function (action, args, onProgress) {
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      exec(function (result) {
+        if (typeof onProgress === 'function') onProgress(result);
+        if (!settled) {
+          settled = true;
+          resolve(result);
+        }
+      }, function (err) {
+        var error = new Error(nativeErrorMessage(err));
+        error.native = err;
+        reject(error);
+      }, SERVICE, action, args || []);
+    });
+  },
+
   Router: Router
 };
+
+// Identity constants, read-only: the plugin id, this bridge's version (== plugin.xml)
+// and the native service name exec() talks to.
+Object.defineProperties(boogieWebserver, {
+  ID: { value: PLUGIN_ID, enumerable: true },
+  VERSION: { value: VERSION, enumerable: true },
+  SERVICE: { value: SERVICE, enumerable: true }
+});
 
 module.exports = boogieWebserver;
