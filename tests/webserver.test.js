@@ -204,6 +204,24 @@ test('start({advertise: true}) uses the default service name', () => {
   assert.equal('wsPort' in calls[0].args[0], false);
 });
 
+test('start({foreground, hostname}) passes both through', () => {
+  const webserver = loadPlugin();
+  webserver.start({ foreground: { title: 'My server', text: 'up' }, hostname: ' myapp ' });
+  assert.deepEqual(calls[0].args[0].foreground, { title: 'My server', text: 'up' });
+  assert.equal(calls[0].args[0].hostname, 'myapp');
+});
+
+test('start({foreground: true}) sends an empty options object; false sends nothing', () => {
+  let webserver = loadPlugin();
+  webserver.start({ foreground: true });
+  assert.deepEqual(calls[0].args[0].foreground, {});
+  calls.length = 0;
+  webserver = loadPlugin();
+  webserver.start({ foreground: false, hostname: '' });
+  assert.equal('foreground' in calls[0].args[0], false);
+  assert.equal('hostname' in calls[0].args[0], false);
+});
+
 test('start({ping: false}) disables the native health endpoint', () => {
   const webserver = loadPlugin();
   webserver.start({ ping: false });

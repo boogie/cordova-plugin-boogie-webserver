@@ -82,15 +82,18 @@ await boogieWebserver.stop();
 
 ### `start(options)`
 
-`options` is `{ port, timeout, websocket, wsPort, advertise, ping, static }` (or a
-bare port number). `port` defaults to `8080`; `timeout` is the per-request answer deadline in
+`options` is `{ port, timeout, websocket, wsPort, advertise, ping, static, foreground,
+hostname }` (or a bare port number). `port` defaults to `8080`; `timeout` is the per-request answer deadline in
 milliseconds, default `30000` — a request your handler never answers gets a `504`
 after that. `websocket: true` also starts a WebSocket server on `wsPort` (default
 `port + 1`). `advertise: true` (or a name string) registers the server via
 mDNS/Bonjour as `_http._tcp` so LAN clients can discover it. `ping: false` disables
-the built-in health endpoint (below). Resolves `{ ip, port, url }` plus
-`{ wsPort, wsUrl }` when WebSocket is enabled; rejects if the server is already
-running or a port is taken.
+the built-in health endpoint (below). `foreground` and `hostname` are described
+under [Staying up in the background](#staying-up-in-the-background) and
+[Discovery](#discovery--finding-the-phone-on-the-lan). Resolves `{ ip, port, url,
+foreground }` plus `{ wsPort, wsUrl }` when WebSocket is enabled and
+`{ hostname, hostUrl }` when a host name was published; rejects if the server is
+already running or a port is taken.
 
 ### Health check: `GET /__boogie/ping`
 
@@ -98,7 +101,7 @@ The native side answers this path itself — it never reaches your JS handler, s
 works even while your app is still booting or before `onRequest` is registered:
 
 ```json
-{ "ok": true, "plugin": "cordova-plugin-boogie-webserver", "version": "1.4.0", "handler": true }
+{ "ok": true, "plugin": "cordova-plugin-boogie-webserver", "version": "1.5.0", "handler": true }
 ```
 
 `handler` tells the caller whether a JS request handler is registered yet — the
@@ -162,12 +165,13 @@ therefore gets two uniform escape hatches (the same on every `boogie*` plugin):
   ```json
   {
     "id": "cordova-plugin-boogie-webserver",
-    "version": "1.4.0",
+    "version": "1.5.0",
     "platform": "android",
     "api": 1,
     "actions": ["describe", "isRunning", "onRequest", "onWebSocketEvent", "sendResponse",
                 "start", "stop", "wsBroadcast", "wsClients", "wsClose", "wsSend"],
-    "features": { "websocket": true, "bonjour": true, "static": true, "ping": true }
+    "features": { "websocket": true, "bonjour": true, "static": true, "ping": true,
+                  "foreground": true, "foregroundKind": "service", "hostname": true }
   }
   ```
 
@@ -312,6 +316,39 @@ trusting. The pragmatic stance: plain `ws://`, treat the LAN as hostile anyway (
 token on every request/connection), and terminate TLS in front if a deployment truly
 needs wire encryption. `docs/api-design.md` covers this in more depth.
 
+## Staying up in the background
+
+A backgrounded app is a cached process on Android, and Android 12+ freezes cached
+processes outright: the listener thread stops with the app, and nothing answers —
+not even the native ping — until the app is in front again. The one thing that
+keeps a process out of that state is a foreground service, which costs a
+persistent notification.
+
+```js
+boogieWebserver.start({
+  port: 8080,
+  foreground: { title: 'MyApp web server', text: 'Answering on the local network' }
+});
+```
+
+- **Android** starts a `dataSync` foreground service with that notification
+  (`title` defaults to "Web server", `text` to the server URL) and stops it with the
+  server. The plugin adds the `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`
+  and `POST_NOTIFICATIONS` permissions and the `<service>` to the manifest. On
+  Android 13+ the notification only shows once the app holds the notification
+  permission (`POST_NOTIFICATIONS`, a runtime permission the app asks for); the
+  service runs either way. Android 12+ refuses a foreground service started while
+  the app is in the background — call `start()` from the foreground.
+- **iOS** has no persistent service. `foreground` begins a background task when
+  the app leaves the foreground, which keeps the server answering for the grace
+  period the system grants (about 30 s), then ends it. Longer than that needs one
+  of the app's own `UIBackgroundModes` (audio, Bluetooth, VoIP); the server itself
+  never suspends (`GCDWebServerOption_AutomaticallySuspendInBackground` is off).
+- `foreground: true` uses the defaults; the `start()` result carries
+  `foreground: true|false` telling whether the service/task was armed.
+- `describe()` reports `features.foreground` and `features.foregroundKind`
+  (`"service"` on Android, `"task"` on iOS).
+
 ## Discovery — finding the phone on the LAN
 
 - `start({ advertise: 'MyApp' })` registers the HTTP server via **mDNS/Bonjour**
@@ -319,6 +356,19 @@ needs wire encryption. `docs/api-design.md` covers this in more depth.
   support on iOS. Any zeroconf client resolves it to IP + port: `dns-sd -B _http._tcp`
   (macOS), Avahi (Linux), `NWBrowser` (iOS), `NsdManager` (Android),
   `cordova-plugin-zeroconf` (another Cordova app).
+- `start({ hostname: 'myapp' })` publishes a **host name of your own**,
+  `myapp.local`, so browsers on the LAN open `http://myapp.local:8080/` directly —
+  no Bonjour browser needed. Neither OS offers an API for this (they only advertise
+  services under the device's own host name), so the plugin answers the mDNS A
+  queries itself: on Android with a small responder on the multicast group (it holds
+  a Wi-Fi multicast lock while the server runs; the `CHANGE_WIFI_MULTICAST_STATE`
+  permission is added), on iOS through the system's mDNSResponder
+  (`DNSServiceRegisterRecord`). Letters, digits and dashes; `.local` may be given or
+  not; IPv4 only. The `start()` result carries `hostname` and `hostUrl` when the
+  name went up. Pick a name that is unique on the network — there is no conflict
+  probing, two devices with the same name would both answer. Resolves on macOS,
+  iOS, Windows 10+ and Linux with Avahi; some Android browsers do not resolve
+  `.local` names at all, use the `url` there.
 - Fallback for multicast-blocking networks: render the `url` from `start()` as a QR
   code in your app — it doubles as the auth handshake if you embed a token.
 - More options (UDP beacon, cloud rendezvous) in `docs/api-design.md`.

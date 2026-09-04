@@ -4,7 +4,7 @@
 
 // Kept in sync with plugin.xml by tests/plugin-structure.test.js.
 static NSString* const kPluginId = @"cordova-plugin-boogie-webserver";
-static NSString* const kPluginVersion = @"1.4.0";
+static NSString* const kPluginVersion = @"1.5.0";
 // Bridge contract version answered by describe:.
 static NSInteger const kBridgeApi = 1;
 // Reserved path answered natively (health check) — never reaches the JS handler.
@@ -30,6 +30,15 @@ static NSString* const kPingPath = @"/__boogie/ping";
     wsClientIds = [NSMutableDictionary dictionary];
     wsClientMeta = [NSMutableDictionary dictionary];
     wsPendingHandshakes = [NSMutableArray array];
+    keepAliveWanted = NO;
+    backgroundTask = UIBackgroundTaskInvalid;
+    hostServiceRef = NULL;
+    hostName = nil;
+    NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+    [center addObserver:self selector:@selector(appDidEnterBackground)
+                   name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [center addObserver:self selector:@selector(appWillEnterForeground)
+                   name:UIApplicationWillEnterForegroundNotification object:nil];
 }
 
 - (void)start:(CDVInvokedUrlCommand*)command {
@@ -94,6 +103,15 @@ static NSString* const kPingPath = @"/__boogie/ping";
     }
     serverPort = port;
 
+    // foreground: true or {title, text}. iOS has no persistent service; what it
+    // gives is a background task, and the app's own UIBackgroundModes beyond that.
+    id foreground = options[@"foreground"];
+    keepAliveWanted = foreground != nil && ![foreground isKindOfClass:[NSNull class]]
+        && !([foreground isKindOfClass:[NSNumber class]] && ![foreground boolValue]);
+
+    NSString* hostname = [WebserverPlugin sanitizeHostname:options[@"hostname"]];
+    if (hostname) [self publishHostname:hostname address:[self getWiFiAddress]];
+
     if ([options[@"websocket"] boolValue]) {
         NSInteger wsPort = [options[@"wsPort"] integerValue];
         if (wsPort <= 0) wsPort = port + 1;
@@ -114,6 +132,11 @@ static NSString* const kPingPath = @"/__boogie/ping";
         result[@"wsPort"] = @(wsServerPort);
         result[@"wsUrl"] = [NSString stringWithFormat:@"ws://%@:%ld", ip, (long)wsServerPort];
     }
+    if (hostName) {
+        result[@"hostname"] = [hostName stringByAppendingString:@".local"];
+        result[@"hostUrl"] = [NSString stringWithFormat:@"http://%@.local:%ld", hostName, (long)port];
+    }
+    result[@"foreground"] = @(keepAliveWanted);
     CDVPluginResult* res = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:result];
     [self.commandDelegate sendPluginResult:res callbackId:command.callbackId];
 }
@@ -257,6 +280,9 @@ static NSString* const kPingPath = @"/__boogie/ping";
 }
 
 - (void)stopServerInternal {
+    [self unpublishHostname];
+    keepAliveWanted = NO;
+    [self endBackgroundTask];
     // Release parked worker threads first so stop doesn't wait out their timeouts.
     @synchronized (self) {
         for (NSString* key in pendingRequests) {
@@ -405,7 +431,10 @@ static NSString* const kPingPath = @"/__boogie/ping";
                                 @"features": @{ @"websocket": @YES,
                                                 @"bonjour": @YES,
                                                 @"static": @YES,
-                                                @"ping": @YES } };
+                                                @"ping": @YES,
+                                                @"foreground": @YES,
+                                                @"foregroundKind": @"task",
+                                                @"hostname": @YES } };
     CDVPluginResult* res = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:envelope];
     [self.commandDelegate sendPluginResult:res callbackId:command.callbackId];
 }
@@ -519,10 +548,92 @@ static NSString* const kPingPath = @"/__boogie/ping";
 }
 
 - (void)dispose {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self stopServerInternal];
     requestCallbackId = nil;
     wsCallbackId = nil;
     [super dispose];
+}
+
+#pragma mark - Keeping the server answering in the background
+
+- (void)appDidEnterBackground {
+    if (!webServer || !keepAliveWanted || backgroundTask != UIBackgroundTaskInvalid) return;
+    __weak __typeof__(self) weakSelf = self;
+    backgroundTask = [[UIApplication sharedApplication] beginBackgroundTaskWithName:@"boogie-webserver"
+                                                                  expirationHandler:^{
+        [weakSelf endBackgroundTask];
+    }];
+}
+
+- (void)appWillEnterForeground {
+    [self endBackgroundTask];
+}
+
+- (void)endBackgroundTask {
+    if (backgroundTask == UIBackgroundTaskInvalid) return;
+    [[UIApplication sharedApplication] endBackgroundTask:backgroundTask];
+    backgroundTask = UIBackgroundTaskInvalid;
+}
+
+#pragma mark - A host name of our own (<name>.local)
+
+// "PeekSmith.local." -> "peeksmith"; anything unusable -> nil.
++ (NSString*)sanitizeHostname:(id)raw {
+    if (![raw isKindOfClass:[NSString class]]) return nil;
+    NSString* s = [[raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    while ([s hasSuffix:@"."]) s = [s substringToIndex:s.length - 1];
+    if ([s hasSuffix:@".local"]) s = [s substringToIndex:s.length - 6];
+    NSMutableString* out = [NSMutableString string];
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) [out appendFormat:@"%C", c];
+        else if (c == '-' || c == ' ' || c == '_') [out appendString:@"-"];
+    }
+    NSString* name = [out stringByReplacingOccurrencesOfString:@"-+" withString:@"-"
+                                                       options:NSRegularExpressionSearch
+                                                         range:NSMakeRange(0, out.length)];
+    name = [name stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"-"]];
+    if (name.length == 0) return nil;
+    return name.length > 63 ? [name substringToIndex:63] : name;
+}
+
+static void BoogieHostRecordCallback(DNSServiceRef sdRef, DNSRecordRef recordRef, DNSServiceFlags flags,
+                                     DNSServiceErrorType errorCode, void* context) {
+    if (errorCode != kDNSServiceErr_NoError) {
+        NSLog(@"[BoogieWebserver] host record error %d", (int)errorCode);
+    }
+}
+
+- (void)publishHostname:(NSString*)name address:(NSString*)ip {
+    [self unpublishHostname];
+    struct in_addr addr;
+    if (inet_pton(AF_INET, ip.UTF8String, &addr) != 1) return;
+    DNSServiceRef ref = NULL;
+    if (DNSServiceCreateConnection(&ref) != kDNSServiceErr_NoError) return;
+    DNSRecordRef record = NULL;
+    NSString* fqdn = [name stringByAppendingString:@".local."];
+    DNSServiceErrorType err = DNSServiceRegisterRecord(ref, &record, kDNSServiceFlagsUnique,
+                                                       kDNSServiceInterfaceIndexAny, fqdn.UTF8String,
+                                                       kDNSServiceType_A, kDNSServiceClass_IN,
+                                                       sizeof(addr.s_addr), &addr.s_addr, 120,
+                                                       BoogieHostRecordCallback, NULL);
+    if (err != kDNSServiceErr_NoError) {
+        NSLog(@"[BoogieWebserver] host name %@.local not published: %d", name, (int)err);
+        DNSServiceRefDeallocate(ref);
+        return;
+    }
+    DNSServiceSetDispatchQueue(ref, dispatch_get_main_queue());
+    hostServiceRef = ref;
+    hostName = name;
+}
+
+- (void)unpublishHostname {
+    if (hostServiceRef) {
+        DNSServiceRefDeallocate(hostServiceRef);   // withdraws the record
+        hostServiceRef = NULL;
+    }
+    hostName = nil;
 }
 
 - (NSString*)getWiFiAddress {

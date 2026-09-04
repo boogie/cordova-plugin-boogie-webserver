@@ -2,7 +2,7 @@
 <plugin xmlns="http://apache.org/cordova/ns/plugins/1.0"
         xmlns:android="http://schemas.android.com/apk/res/android"
         id="cordova-plugin-boogie-webserver"
-        version="1.4.0">
+        version="1.5.0">
     <name>Boogie Local Webserver</name>
     <description>Local HTTP + WebSocket server for Cordova apps (Android + iOS) — incoming requests are handled in JavaScript, with an Express-style router and mDNS/Bonjour advertising. Promise-based fork of benkesmith-local-webserver. JS global: boogieWebserver.</description>
     <license>MIT</license>
@@ -27,6 +27,23 @@
         </config-file>
 
         <source-file src="src/android/WebserverPlugin.java" target-dir="src/hu/barthazi/webserver" />
+        <source-file src="src/android/WebserverForegroundService.java" target-dir="src/hu/barthazi/webserver" />
+        <source-file src="src/android/MdnsHostResponder.java" target-dir="src/hu/barthazi/webserver" />
+
+        <!-- start({foreground}) runs a foreground service so the listener survives
+             the app being backgrounded (Android 12+ freezes cached processes);
+             start({hostname}) needs multicast for the mDNS answers. -->
+        <config-file target="AndroidManifest.xml" parent="/manifest">
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+            <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+        </config-file>
+        <config-file target="AndroidManifest.xml" parent="/manifest/application">
+            <service android:name="hu.barthazi.webserver.WebserverForegroundService"
+                     android:exported="false"
+                     android:foregroundServiceType="dataSync" />
+        </config-file>
 
         <!-- Embedded HTTP server (small JARs from Maven Central; mavenCentral() is
              already in Cordova's repositories.gradle). The websocket artifact carries

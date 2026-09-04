@@ -109,6 +109,35 @@ test('iOS describe lists every dispatched action, sorted', () => {
   assert.deepEqual(listed, [...new Set(dispatched)].sort());
 });
 
+// The foreground service only works if the manifest knows it: the <service> with
+// its type, and the permissions Android 14 checks at startForeground().
+test('plugin.xml declares the foreground service and its permissions', () => {
+  const app = pluginXml.match(/<config-file target="AndroidManifest.xml" parent="\/manifest\/application">([\s\S]*?)<\/config-file>/);
+  assert.ok(app, 'no /manifest/application config-file');
+  assert.match(app[1], /<service android:name="hu\.barthazi\.webserver\.WebserverForegroundService"/);
+  assert.match(app[1], /android:foregroundServiceType="dataSync"/);
+  assert.match(app[1], /android:exported="false"/);
+  const manifest = pluginXml.match(/<config-file target="AndroidManifest.xml" parent="\/manifest">([\s\S]*?)<\/config-file>/);
+  assert.ok(manifest, 'no /manifest config-file');
+  for (const p of ['FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_DATA_SYNC', 'POST_NOTIFICATIONS', 'CHANGE_WIFI_MULTICAST_STATE']) {
+    assert.ok(manifest[1].includes(`android.permission.${p}`), `missing permission ${p}`);
+  }
+  assert.ok(fs.existsSync(path.join(root, 'src', 'android', 'WebserverForegroundService.java')));
+  assert.ok(fs.existsSync(path.join(root, 'src', 'android', 'MdnsHostResponder.java')));
+});
+
+test('both platforms read the foreground and hostname start options', () => {
+  assert.ok(java.includes('options.opt("foreground")'), 'Android ignores foreground');
+  assert.ok(java.includes('options.optString("hostname"'), 'Android ignores hostname');
+  assert.ok(objc.includes('options[@"foreground"]'), 'iOS ignores foreground');
+  assert.ok(objc.includes('options[@"hostname"]'), 'iOS ignores hostname');
+  for (const src of [java, objc]) {
+    for (const feature of ['foreground', 'foregroundKind', 'hostname']) {
+      assert.ok(src.includes(`"${feature}"`), `describe does not report ${feature}`);
+    }
+  }
+});
+
 test('the iOS header declares every dispatched method', () => {
   const header = fs.readFileSync(path.join(root, 'src', 'ios', 'WebserverPlugin.h'), 'utf8');
   const dispatched = [...objc.matchAll(/^- \(void\)(\w+):\(CDVInvokedUrlCommand\*\)command/gm)].map((m) => m[1]);

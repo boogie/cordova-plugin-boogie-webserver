@@ -4,6 +4,7 @@
 #import "GCDWebServerDataResponse.h"
 #import "GCDWebServerFileResponse.h"
 #import "PSWebSocketServer.h"
+#import <dns_sd.h>
 
 @class BoogiePendingRequest;
 
@@ -26,6 +27,14 @@
     NSMutableDictionary<NSValue*, NSString*>* wsClientIds;
     NSMutableDictionary<NSValue*, NSDictionary*>* wsClientMeta;
     NSMutableArray<NSURLRequest*>* wsPendingHandshakes;
+
+    // start({foreground}): a background task keeps the server answering for the
+    // grace period iOS grants after the app leaves the foreground.
+    BOOL keepAliveWanted;
+    UIBackgroundTaskIdentifier backgroundTask;
+    // start({hostname}): an A record for <hostname>.local through mDNSResponder.
+    DNSServiceRef hostServiceRef;
+    NSString* hostName;
 }
 
 - (void)start:(CDVInvokedUrlCommand*)command;

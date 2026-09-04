@@ -1,6 +1,9 @@
 package hu.barthazi.webserver;
 
 import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+import android.util.Log;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.util.Base64;
@@ -37,7 +40,7 @@ public class WebserverPlugin extends CordovaPlugin {
 
     // Kept in sync with plugin.xml by tests/plugin-structure.test.js.
     private static final String PLUGIN_ID = "cordova-plugin-boogie-webserver";
-    private static final String PLUGIN_VERSION = "1.4.0";
+    private static final String PLUGIN_VERSION = "1.5.0";
     // Bridge contract version answered by "describe".
     private static final int BRIDGE_API = 1;
     // Every action execute() dispatches, sorted — plugin-structure.test.js checks it
@@ -99,6 +102,11 @@ public class WebserverPlugin extends CordovaPlugin {
 
     private NsdManager nsdManager;
     private NsdManager.RegistrationListener nsdListener;
+    private static final String TAG = "BoogieWebserver";
+    // start({foreground}) keeps the process alive with a foreground service.
+    private boolean foregroundActive = false;
+    // start({hostname}) answers mDNS for <hostname>.local.
+    private MdnsHostResponder hostResponder;
 
     @Override
     public boolean execute(String action, JSONArray args, CallbackContext callbackContext) throws JSONException {
@@ -160,6 +168,9 @@ public class WebserverPlugin extends CordovaPlugin {
             features.put("bonjour", true);
             features.put("static", true);
             features.put("ping", true);
+            features.put("foreground", true);
+            features.put("foregroundKind", "service");
+            features.put("hostname", true);
             envelope.put("id", PLUGIN_ID);
             envelope.put("version", PLUGIN_VERSION);
             envelope.put("platform", "android");
@@ -229,8 +240,34 @@ public class WebserverPlugin extends CordovaPlugin {
             registerNsd(advertiseName, port);
         }
 
+        String ip = getLocalIpAddress();
+
+        // A host name of our own (http://<name>.local:<port>/). Best effort: the
+        // server is up either way, the result just says whether the name is.
+        String hostname = MdnsHostResponder.sanitize(options.optString("hostname", ""));
+        if (hostname != null) {
+            try {
+                MdnsHostResponder responder = new MdnsHostResponder(cordova.getContext(), hostname, ipBytes(ip));
+                responder.start();
+                hostResponder = responder;
+            } catch (Exception e) {
+                Log.w(TAG, "host name " + hostname + ".local not published: " + e.getMessage());
+                hostResponder = null;
+            }
+        }
+
+        // foreground: true or {title, text} — see WebserverForegroundService.
+        Object foreground = options.opt("foreground");
+        if (foreground != null && !JSONObject.NULL.equals(foreground)
+                && !(foreground instanceof Boolean && !((Boolean) foreground))) {
+            JSONObject fg = foreground instanceof JSONObject ? (JSONObject) foreground : new JSONObject();
+            String title = fg.optString("title", "");
+            String text = fg.optString("text", "");
+            if (text.isEmpty()) text = "http://" + ip + ":" + port;
+            startForegroundService(title, text);
+        }
+
         try {
-            String ip = getLocalIpAddress();
             JSONObject result = new JSONObject();
             result.put("ip", ip);
             result.put("port", port);
@@ -239,6 +276,11 @@ public class WebserverPlugin extends CordovaPlugin {
                 result.put("wsPort", wsPort);
                 result.put("wsUrl", "ws://" + ip + ":" + wsPort);
             }
+            if (hostResponder != null) {
+                result.put("hostname", hostResponder.hostname() + ".local");
+                result.put("hostUrl", "http://" + hostResponder.hostname() + ".local:" + port);
+            }
+            result.put("foreground", foregroundActive);
             callback.success(result);
         } catch (JSONException e) {
             callback.error("Failed to build start result: " + e.getMessage());
@@ -399,6 +441,8 @@ public class WebserverPlugin extends CordovaPlugin {
     private void stopServerInternal() {
         staticConfig = null;
         unregisterNsd();
+        stopHostResponder();
+        stopForegroundService();
         if (wsServer != null) {
             wsServer.stop();
             wsServer = null;
@@ -691,6 +735,47 @@ public class WebserverPlugin extends CordovaPlugin {
                 return code;
             }
         };
+    }
+
+    private void startForegroundService(String title, String text) {
+        Context context = cordova.getContext();
+        Intent intent = WebserverForegroundService.intentFor(context, title, text);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent);
+            } else {
+                context.startService(intent);
+            }
+            foregroundActive = true;
+        } catch (Exception e) {
+            // Android 12+ refuses a foreground service started from the background;
+            // the server still runs, it just will not survive being backgrounded.
+            Log.w(TAG, "foreground service not started: " + e.getMessage());
+            foregroundActive = false;
+        }
+    }
+
+    private void stopForegroundService() {
+        if (!foregroundActive) return;
+        foregroundActive = false;
+        try {
+            Context context = cordova.getContext();
+            context.stopService(new Intent(context, WebserverForegroundService.class));
+        } catch (Exception e) {
+            Log.w(TAG, "foreground service not stopped: " + e.getMessage());
+        }
+    }
+
+    private void stopHostResponder() {
+        MdnsHostResponder responder = hostResponder;
+        hostResponder = null;
+        if (responder != null) responder.stop();
+    }
+
+    private static byte[] ipBytes(String ip) throws java.net.UnknownHostException {
+        byte[] b = java.net.InetAddress.getByName(ip).getAddress();
+        if (b.length != 4) throw new java.net.UnknownHostException("not an IPv4 address: " + ip);
+        return b;
     }
 
     private String getLocalIpAddress() {

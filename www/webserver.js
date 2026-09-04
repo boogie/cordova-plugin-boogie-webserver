@@ -11,7 +11,7 @@ var Router = require('./router');
 var SERVICE = 'WebserverPlugin';
 var PLUGIN_ID = 'cordova-plugin-boogie-webserver';
 // Kept in sync with plugin.xml by tests/plugin-structure.test.js.
-var VERSION = '1.4.0';
+var VERSION = '1.5.0';
 
 function callNative(action, args) {
   return new Promise(function (resolve, reject) {
@@ -120,9 +120,17 @@ var boogieWebserver = {
   // 'www/remote-ui') or an absolute/file:// path; index defaults to 'index.html';
   // fallback (e.g. 'index.html') enables SPA-style fallback for extension-less GET
   // paths outside the exclude prefixes (default ['/api']). Precedence per request:
-  // ping -> existing static file (GET) -> the JS onRequest handler. Resolves
-  // {ip, port, url} plus {wsPort, wsUrl} when websocket is enabled. Rejects if the
-  // server is already running or a port is taken.
+  // ping -> existing static file (GET) -> the JS onRequest handler.
+  // foreground: true or {title, text} keeps the server answering while the app is
+  // in the background: on Android a foreground service with that notification (the
+  // process would be frozen otherwise), on iOS a background task for the grace
+  // period the system grants (longer needs the app's own UIBackgroundModes).
+  // hostname: 'peeksmith' publishes <hostname>.local for this device over mDNS, so
+  // http://peeksmith.local:<port>/ resolves on the LAN; letters, digits and dashes,
+  // '.local' may be included or not. Resolves {ip, port, url, foreground} plus
+  // {wsPort, wsUrl} when websocket is enabled and {hostname, hostUrl} when the host
+  // name was published. Rejects if the server is already running or a port is
+  // taken.
   start: function (options) {
     if (typeof options === 'number') options = { port: options };
     options = options || {};
@@ -137,6 +145,16 @@ var boogieWebserver = {
     }
     if (options.advertise) {
       payload.advertise = options.advertise === true ? 'boogie-webserver' : String(options.advertise);
+    }
+    if (options.foreground) {
+      var fg = options.foreground;
+      payload.foreground = (typeof fg === 'object') ? {
+        title: typeof fg.title === 'string' ? fg.title : '',
+        text: typeof fg.text === 'string' ? fg.text : ''
+      } : {};
+    }
+    if (typeof options.hostname === 'string' && options.hostname.trim()) {
+      payload.hostname = options.hostname.trim();
     }
     if (options.static && typeof options.static.root === 'string') {
       payload.static = {
